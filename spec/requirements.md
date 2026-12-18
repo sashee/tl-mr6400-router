@@ -39,6 +39,8 @@
 ## SSH
 
 * reachable only from the LAN (wifi and wired), port 22
+* has to support Ed25519 keys
+* has to support post-quantum key exchange
 
 ## LTE
 
