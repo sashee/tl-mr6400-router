@@ -1,0 +1,48 @@
+# Requirements
+
+* must be buildable with Nix
+* unnecessary things that are not included:
+    * web interface
+    * package management
+    * ppp and ppp-mod-pppoe
+        * no PPP
+    * uclient-fetch, ca-bundle, libustream-mbedtls
+        * no outgoing HTTPS connections
+* ssh login works with:
+    * `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMLL9PCVcxgn98HQPQWNR618rPF0uxnGDQaUNeDCxumI sashee@sashee-laptop`
+    * password authentication is disabled
+* all configuration is statically embedded in the image
+    * except for the wifi password
+    * there should be no extra setup needed after flashing the system except for setting the wifi pw, even if there was no previous setting
+
+## Wifi config
+
+* regulatory domain: `HU`
+* SSID: `TP-Link_674C`
+* WPA2/WPA3 mixed mode
+
+## System
+
+* hostname: `TP-Link-674C`
+* OpenWRT 25.12.6
+* timezone is UTC
+* carrier DNS
+
+## Firewall
+
+* nothing allowed in from the LTE except what IPv6 needs (ICMPv6, DHCPv6) and return traffic
+
+## LAN
+
+* ipv6 and ipv4 are supported
+
+## SSH
+
+* reachable only from the LAN (wifi and wired), port 22
+
+## LTE
+
+* apn: `net`
+* pdptype: `ip`
+    * this needs to be updated once ipv6 becomes supported by carrier
+* auth: `none`
