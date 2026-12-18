@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            sandbox = true
+
+      # Keeps the OpenWrt downloads (SDK, ImageBuilders, packages) and the
+      # built images between runs.
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          gc-max-store-size-linux: 6G
+          purge: true
+          purge-prefixes: nix-${{ runner.os }}-
+          purge-created: 0
+          purge-primary-key: never
+
+      # Builds the images and runs all tests: static image checks, the
+      # emulated first boot of the router image and the QEMU VM tests.
+      - name: nix flake check
+        run: nix flake check -L
+
+      - name: Build the router image
+        run: nix build .#image -o router-image
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openwrt-tl-mr6400-v5
+          path: |
+            router-image/*-squashfs-sysupgrade.bin
+            router-image/*-squashfs-tftp-recovery.bin
+            router-image/*.manifest
+            router-image/sha256sums

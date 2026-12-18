@@ -1,0 +1,87 @@
+# Test derivations, run by `nix flake check`.
+#
+#   image     static checks of the router image (size, packages, files)
+#   firstboot the router image's first boot and a settings-keeping upgrade,
+#             emulated with proot + qemu-user on its real root filesystem
+#   vm        the QEMU (malta) image booted in QEMU: SSH, firewall, LAN
+#             client (DHCP, DNS, IPv6, NAT), Wi-Fi (WPA2/WPA3) and upgrade
+{ pkgs, lib, uci, settings, routerConfig, release, images, dropbear, apps }:
+
+let
+  # Everything the tests compare against, derived from the same Nix values
+  # that produce the images.
+  expectations = {
+    inherit (settings) hostname timezone wifi lte;
+    authorizedKeys = settings.ssh.authorizedKeys;
+    sshPort = settings.ssh.port;
+    inherit (routerConfig) scriptPath;
+    firewall = uci.normalizeSections routerConfig.firewall;
+    dropbear = uci.normalizeSections routerConfig.dropbear;
+    boards = lib.mapAttrs (_: board: { wan = uci.normalizeOptions board.wan; }) routerConfig.boards;
+    inherit (settings) forbiddenPackages;
+    requiredPackages = [
+      "dropbear"
+      "dnsmasq"
+      "firewall4"
+      "odhcpd-ipv6only"
+      "wpad-basic-mbedtls"
+      "kmod-mt7603"
+      "swconfig"
+      "uqmi"
+      "kmod-usb-net-qmi-wwan"
+    ];
+    postQuantumKex = [ "mlkem768x25519-sha256" "sntrup761x25519-sha512" ];
+    inherit (release.router) maxImageBytes;
+  };
+
+  configFile = name: config:
+    pkgs.writeText "${name}.json" (builtins.toJSON ({ inherit expectations; } // config));
+
+  python = pkgs.python3;
+
+  runTest = name: { script, config, inputs ? [ ] }:
+    let file = configFile name config; in
+    pkgs.runCommand "openwrt-test-${name}"
+      {
+        nativeBuildInputs = [ python ] ++ inputs;
+        # For running a test by hand: python3 tests/... $(nix build .#checks.x86_64-linux.<name>.config)
+        passthru.config = file;
+      } ''
+      export HOME=$TMPDIR
+      python3 -u ${script} ${file}
+      touch $out
+    '';
+in
+{
+  image = runTest "image" {
+    script = "${../tests}/image/image_check.py";
+    config = {
+      image = images.router;
+      dropbear = "${dropbear}/bin/dropbear";
+      unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
+    };
+  };
+
+  firstboot = runTest "firstboot" {
+    script = "${../tests}/firstboot/firstboot_test.py";
+    config = {
+      image = images.router;
+      unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
+      proot = "${pkgs.proot}/bin/proot";
+      qemu = "${pkgs.qemu-user}/bin/qemu-mipsel";
+    };
+  };
+
+  vm = runTest "vm" {
+    script = "${../tests}/vm/router_test.py";
+    inputs = [ pkgs.openssh ];
+    config = {
+      image = images.qemu;
+      qemu = "${pkgs.qemu}/bin/qemu-system-mipsel";
+      testKey = "${images.testKey}/id_ed25519";
+      testPublicKey = "${images.testKey}/id_ed25519.pub";
+      # The laptop-side command, run against the VM.
+      setWifiPassword = apps.set-wifi-password.program;
+    };
+  };
+}

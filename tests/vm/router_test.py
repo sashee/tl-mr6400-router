@@ -1,0 +1,574 @@
+"""VM tests: the QEMU (malta) build of the router image booted in QEMU.
+
+Network layout of the router VM:
+  eth0  LAN   QEMU user network 192.168.1.0/24; the host reaches the router's
+              SSH and DNS through it, like a computer on the LAN
+  eth1  WAN   QEMU user network 10.0.2.0/24, stands in for the LTE modem
+              (it provides an address, a gateway and the "carrier" DNS)
+  eth2  LAN   socket link to a second VM acting as a LAN client
+Wi-Fi uses two simulated radios (mac80211_hwsim): radio0 is the router's
+access point, radio1 acts as a Wi-Fi client.
+
+Usage: router_test.py CONFIG.json
+"""
+
+import ipaddress
+import json
+import os
+import pathlib
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import gzip
+import shutil
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from harness import (  # noqa: E402
+    assert_equal,
+    named_section,
+    parse_uci_export,
+    run_tests,
+    sections_of_type,
+)
+from machine import Machine, Ssh, free_port, wait_until  # noqa: E402
+
+CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
+EXPECT = CONFIG["expectations"]
+BOARD = EXPECT["boards"]["qemu"]
+IMAGE_DIR = pathlib.Path(CONFIG["image"])
+KERNEL = next(IMAGE_DIR.glob("*-vmlinux.elf"))
+ROOTFS = next(IMAGE_DIR.glob("*-rootfs-squashfs.img.gz"))
+QEMU = CONFIG["qemu"]
+WORK = pathlib.Path(tempfile.mkdtemp())
+
+KEY = WORK / "id_ed25519"
+shutil.copy(CONFIG["testKey"], KEY)
+KEY.chmod(0o600)
+TEST_PUBLIC_KEY = pathlib.Path(CONFIG["testPublicKey"]).read_text().strip()
+
+PORTS = {name: free_port() for name in ["lan_ssh", "lan_dns", "wan_ssh", "wan_dns", "lan2"]}
+ROUTER_LAN = "192.168.1.1"
+ROUTER_WAN = "10.0.2.15"  # first address of QEMU's user network DHCP
+CARRIER_DNS = "10.0.2.3"  # DNS server of QEMU's user network
+HOST_FROM_WAN = "10.0.2.2"  # QEMU's user network maps this to the host
+PASSWORD = "correct horse battery staple"
+STATE = {}
+
+
+def pristine_disk(name):
+    disk = WORK / f"{name}.img"
+    with gzip.open(ROOTFS) as src, open(disk, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    return disk
+
+
+def base_args(disk, memory):
+    return [
+        QEMU, "-M", "malta", "-m", str(memory),
+        "-kernel", str(KERNEL), "-append", "root=/dev/sda console=ttyS0",
+        "-drive", f"file={disk},format=raw,if=ide",
+        "-nic", "none",
+    ]
+
+
+# All network cards are e1000: QEMU's pcnet (malta's default) loses short
+# frames such as ARP on the link between two VMs.
+def router_args(disk):
+    lan = (f"user,id=lan,ipv6=off,net=192.168.1.0/24,host=192.168.1.2,dhcpstart=192.168.1.240,"
+           f"hostfwd=tcp:127.0.0.1:{PORTS['lan_ssh']}-{ROUTER_LAN}:22,"
+           f"hostfwd=tcp:127.0.0.1:{PORTS['lan_dns']}-{ROUTER_LAN}:53")
+    wan = (f"user,id=wan,ipv6=off,"
+           f"hostfwd=tcp:127.0.0.1:{PORTS['wan_ssh']}-{ROUTER_WAN}:22,"
+           f"hostfwd=tcp:127.0.0.1:{PORTS['wan_dns']}-{ROUTER_WAN}:53")
+    return [
+        *base_args(disk, 256),
+        "-netdev", lan, "-device", "e1000,netdev=lan",
+        "-netdev", wan, "-device", "e1000,netdev=wan",
+        "-netdev", f"socket,id=lan2,listen=127.0.0.1:{PORTS['lan2']}", "-device", "e1000,netdev=lan2",
+    ]
+
+
+def boot_router(name):
+    machine = Machine(name, router_args(pristine_disk(name)), WORK)
+    ssh = Ssh(KEY, PORTS["lan_ssh"])
+    ssh.wait(timeout=900)
+    STATE.update(machine=machine, ssh=ssh)
+    return machine, ssh
+
+
+def ssh(command, **kwargs):
+    return STATE["ssh"](command, **kwargs)
+
+
+def export(config):
+    return parse_uci_export(ssh(f"uci export {config}"))
+
+
+def set_wifi_password(password):
+    """Run the laptop-side `nix run .#set-wifi-password` against the VM."""
+    options = " ".join(Ssh(KEY, PORTS["lan_ssh"]).args()[1:-1])
+    return subprocess.run(
+        [CONFIG["setWifiPassword"], "root@127.0.0.1"],
+        input=password + "\n", capture_output=True, text=True, timeout=120, check=False,
+        env={**os.environ, "ROUTER_SSH_OPTIONS": options})
+
+
+def ssh_debug(port, *options):
+    """Run `ssh -v true`; return (returncode, stderr)."""
+    result = subprocess.run(
+        [*Ssh(KEY, port).args("-v", *options), "true"],
+        capture_output=True, text=True, timeout=120, check=False)
+    return result.returncode, result.stderr
+
+
+# --- DNS over TCP (QEMU forwards TCP; with UDP a dropped query is
+# indistinguishable from a broken forward) ---------------------------------
+
+def dns_query(name, query_id=0x4242):
+    header = struct.pack(">HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
+    labels = b"".join(bytes([len(part)]) + part.encode() for part in name.split("."))
+    return header + labels + b"\0" + struct.pack(">HH", 1, 1)
+
+
+def skip_name(message, pos):
+    while True:
+        length = message[pos]
+        if length == 0:
+            return pos + 1
+        if length & 0xC0 == 0xC0:
+            return pos + 2
+        pos += length + 1
+
+
+def a_records(message):
+    _, _, questions, answers, _, _ = struct.unpack(">HHHHHH", message[:12])
+    pos = 12
+    for _ in range(questions):
+        pos = skip_name(message, pos) + 4
+    addresses = []
+    for _ in range(answers):
+        pos = skip_name(message, pos)
+        rtype, _, _, length = struct.unpack(">HHIH", message[pos:pos + 10])
+        pos += 10
+        if rtype == 1:
+            addresses.append(socket.inet_ntoa(message[pos:pos + 4]))
+        pos += length
+    return addresses
+
+
+def recv_exact(sock, size):
+    data = b""
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        data += chunk
+    return data
+
+
+def resolve_over_tcp(port, name):
+    """A records for name from the DNS server behind the forwarded port, or
+    None if the connection is refused or closed without an answer."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            query = dns_query(name)
+            sock.sendall(struct.pack(">H", len(query)) + query)
+            length = struct.unpack(">H", recv_exact(sock, 2))[0]
+            return a_records(recv_exact(sock, length))
+    except (ConnectionError, OSError):
+        return None
+
+
+# --- boot -------------------------------------------------------------------
+
+def test_boots_and_applies_configuration():
+    boot_router("router")
+    left = ssh("ls /etc/uci-defaults").split()
+    script = pathlib.PurePath(EXPECT["scriptPath"]).name
+    assert script not in left, f"{script} failed on the first boot"
+
+
+def test_hostname_and_timezone():
+    assert_equal(ssh("uname -n").strip(), EXPECT["hostname"], "hostname")
+    assert_equal(ssh("date +%Z").strip(), EXPECT["timezone"], "timezone")
+
+
+# --- SSH --------------------------------------------------------------------
+
+def test_ssh_uses_post_quantum_key_exchange_and_ed25519():
+    code, log = ssh_debug(PORTS["lan_ssh"])
+    assert_equal(code, 0, "ssh exit code")
+    assert "kex: algorithm: mlkem768x25519-sha256" in log, log
+    assert "kex: host key algorithm: ssh-ed25519" in log, log
+    assert 'Authenticated to 127.0.0.1' in log and 'using "publickey"' in log, log
+
+
+def test_ssh_sntrup761_key_exchange_works():
+    code, log = ssh_debug(PORTS["lan_ssh"], "-o", "KexAlgorithms=sntrup761x25519-sha512")
+    assert_equal(code, 0, "ssh exit code")
+    assert "kex: algorithm: sntrup761x25519-sha512" in log, log
+
+
+def test_ssh_password_login_is_disabled():
+    code, log = ssh_debug(PORTS["lan_ssh"], "-o", "PubkeyAuthentication=no",
+                          "-o", "PreferredAuthentications=password,keyboard-interactive")
+    assert code != 0, "login without a key succeeded"
+    assert "Permission denied (publickey)" in log, log
+
+
+def test_ssh_rejects_unknown_key():
+    other = WORK / "other_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+    result = Ssh(other, PORTS["lan_ssh"]).run("true", check=False)
+    assert result.returncode != 0, "an unknown key was accepted"
+
+
+def test_ssh_listens_only_on_lan():
+    listeners = [line.split()[3] for line in ssh("netstat -ltn").splitlines()
+                 if line.startswith("tcp") and line.split()[3].rsplit(":", 1)[1] == str(EXPECT["sshPort"])]
+    assert listeners, "dropbear is not listening"
+    lan = ipaddress.ip_network("192.168.1.0/24")
+    ula = ipaddress.ip_network(ssh("uci get network.globals.ula_prefix").strip())
+    for listener in listeners:
+        address = ipaddress.ip_address(listener.rsplit(":", 1)[0])
+        assert address in lan or address in ula, f"dropbear listens on {listener}"
+
+
+def test_ssh_not_reachable_from_lte_side():
+    result = Ssh(KEY, PORTS["wan_ssh"]).run("true", check=False, timeout=60)
+    assert result.returncode != 0, "SSH works from the LTE side"
+
+
+# --- DNS and firewall ---------------------------------------------------------
+
+# A name the router's dnsmasq answers itself (from /etc/hosts). Upstream
+# lookups cannot be tested: the sandbox has no internet.
+LOCAL_NAME = "localhost"
+
+
+def test_dns_answers_on_lan():
+    answer = resolve_over_tcp(PORTS["lan_dns"], LOCAL_NAME)
+    assert answer == ["127.0.0.1"], f"{LOCAL_NAME} resolved to {answer}"
+
+
+def test_dns_uses_carrier_dns_servers():
+    resolv = ssh("cat /tmp/resolv.conf.d/resolv.conf.auto")
+    assert f"nameserver {CARRIER_DNS}" in resolv, resolv
+
+
+def test_firewall_blocks_dns_from_lte_side():
+    # dnsmasq listens on the WAN address too; only the firewall keeps it out.
+    assert f"{ROUTER_WAN}:53 " in ssh("netstat -ltn"), "precondition: dnsmasq on the WAN address"
+    answer = resolve_over_tcp(PORTS["wan_dns"], LOCAL_NAME)
+    assert answer is None, f"DNS answered from the LTE side: {answer}"
+
+
+def test_firewall_configuration():
+    assert_equal(export("firewall"), EXPECT["firewall"], "firewall configuration")
+
+
+def test_firewall_rules_loaded():
+    chain = ssh("nft list chain inet fw4 input_wan")
+    expected = [r["options"]["name"] for r in sections_of_type(EXPECT["firewall"], "rule")
+                if r["options"].get("dest") is None]
+    for name in expected:
+        assert name in chain, f"rule {name} missing:\n{chain}"
+    for name in ["Allow-Ping", "Allow-DHCP-Renew", "Allow-IGMP"]:
+        assert name not in chain, f"rule {name} present:\n{chain}"
+    assert "reject_from_wan" in chain, chain
+
+
+# --- LAN client -----------------------------------------------------------------
+
+CLIENT_SETUP = """\
+for s in dnsmasq odhcpd firewall dropbear; do /etc/init.d/$s stop; /etc/init.d/$s disable; done
+uci set network.lan.proto=dhcp
+uci -q delete network.lan.ipaddr; uci -q delete network.lan.netmask; uci -q delete network.lan.ip6assign
+uci set network.lan6=interface
+uci set network.lan6.proto=dhcpv6
+uci set network.lan6.device=@lan
+uci commit network
+/etc/init.d/network restart
+"""
+
+
+class OneShotServer:
+    """Accepts one TCP connection on the host, records the first line it
+    receives and closes the connection (BusyBox nc has no timeout option and
+    waits for the server to close)."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+        self.received = b""
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        conn, _ = self.sock.accept()
+        with conn:
+            while b"\n" not in self.received and (chunk := conn.recv(1024)):
+                self.received += chunk
+
+
+def test_lan_client_gets_address_dns_ipv6_and_internet():
+    # QEMU's user network on eth0 runs a DHCP server too. OpenWrt's dnsmasq
+    # sees it at boot and correctly refuses to serve DHCP. Hide it from the
+    # router and the LAN, then restart dnsmasq (test setup only, not part of
+    # the image).
+    ssh("nft add table bridge vmtest && "
+        "nft add chain bridge vmtest forward '{ type filter hook forward priority 0; }' && "
+        "nft add chain bridge vmtest input '{ type filter hook input priority 0; }' && "
+        "nft add rule bridge vmtest forward iifname eth0 udp sport 67 drop && "
+        "nft add rule bridge vmtest input iifname eth0 udp sport 67 drop && "
+        "/etc/init.d/dnsmasq restart")
+    wait_until(lambda: "DHCP, IP range" in ssh("logread | tail -n 40"), 60, 2, "dnsmasq serving DHCP")
+
+    client = Machine("client", [
+        *base_args(pristine_disk("client"), 128),
+        "-netdev", f"socket,id=c0,connect=127.0.0.1:{PORTS['lan2']}",
+        "-device", "e1000,netdev=c0,id=n0,mac=52:54:00:00:0c:01",
+        "-S",
+    ], WORK)
+    try:
+        # The client boots the same image (192.168.1.1, DHCP server); keep it
+        # off the wire until it is reconfigured as a plain DHCP client.
+        client.hmp("set_link n0 off")
+        client.hmp("cont")
+        client.activate_shell(timeout=900)
+        client.shell(CLIENT_SETUP, timeout=120)
+        client.hmp("set_link n0 on")
+
+        def ifstatus(interface, path):
+            return client.shell(f"ifstatus {interface} 2>/dev/null | jsonfilter -e '{path}' 2>/dev/null",
+                                check=False).strip()
+
+        def lease():
+            value = ifstatus("lan", '@["ipv4-address"][0].address')
+            try:
+                return str(ipaddress.IPv4Address(value))
+            except ValueError:
+                return None
+
+        address = wait_until(lease, 180, 3, "a DHCPv4 lease on the client")
+        assert ipaddress.ip_address(address) in ipaddress.ip_network("192.168.1.0/24"), address
+        assert 100 <= int(address.rsplit(".", 1)[1]) < 250, f"{address} is not from the router's pool"
+        assert_equal(ifstatus("lan", '@["dns-server"][0]'), ROUTER_LAN, "DNS server from DHCP")
+        assert f"via {ROUTER_LAN}" in client.shell("ip route show default"), "default route"
+
+        lookup = client.shell(f"nslookup {LOCAL_NAME} {ROUTER_LAN}")
+        assert "127.0.0.1" in lookup, f"the router's DNS did not answer:\n{lookup}"
+
+        ula = ipaddress.ip_network(ssh("uci get network.globals.ula_prefix").strip())
+
+        def client_ipv6():
+            for line in client.shell("ip -6 addr show dev br-lan scope global", check=False).splitlines():
+                parts = line.split()
+                if parts and parts[0] == "inet6":
+                    address = ipaddress.ip_interface(parts[1]).ip
+                    if address in ula:
+                        return str(address)
+            return None
+
+        wait_until(client_ipv6, 180, 3, "an IPv6 address from the router's prefix")
+        router_ipv6 = str(ula.network_address + 1)
+        client.shell(f"ping -c 1 -W 5 {ROUTER_LAN}")
+        client.shell(f"ping6 -c 1 -W 5 {router_ipv6}")
+
+        # LAN -> LTE forwarding with NAT: reach a server on the host through the
+        # router's WAN side.
+        server = OneShotServer()
+        client.shell(f"echo hello-from-lan | nc {HOST_FROM_WAN} {server.port}", timeout=60)
+        wait_until(lambda: b"hello-from-lan" in server.received, 30, 1, "data from the LAN client")
+    finally:
+        client.stop()
+
+
+# --- Wi-Fi ----------------------------------------------------------------------
+
+def access_point_up():
+    return "type AP" in ssh("iw dev")
+
+
+STATION = "phy1-sta0"
+
+
+def station_status():
+    output = ssh(f"wpa_cli -p /var/run/wpa_supplicant -i {STATION} status 2>/dev/null", check=False)
+    return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+
+
+def connect_station(encryption, key, timeout=90):
+    """Configure radio1 as a Wi-Fi client of the router's access point;
+    return its wpa_cli status once connected, None on timeout."""
+    # Remove the previous client first, so its connection is not mistaken
+    # for the new one.
+    ssh("uci -q delete wireless.sta; uci commit wireless; wifi reload")
+    wait_until(lambda: STATION not in ssh("iw dev"), 60, 2, "the old Wi-Fi client to go away")
+
+    q = shlex.quote
+    ssh("uci set wireless.sta=wifi-iface; uci set wireless.sta.device=radio1; "
+        "uci set wireless.sta.mode=sta; "
+        f"uci set wireless.sta.ssid={q(EXPECT['wifi']['ssid'])}; "
+        f"uci set wireless.sta.encryption={q(encryption)}; "
+        f"uci set wireless.sta.key={q(key)}; "
+        "uci commit wireless; wifi reload")
+
+    def connected():
+        status = station_status()
+        return status if status.get("wpa_state") == "COMPLETED" else None
+
+    try:
+        return wait_until(connected, timeout, 3, f"Wi-Fi client ({encryption})")
+    except TimeoutError:
+        return None
+
+
+def test_wifi_is_off_without_password():
+    assert_equal(ssh("uci get wireless.ap.disabled").strip(), "1", "wireless.ap.disabled")
+    assert not access_point_up(), "an access point runs without a password"
+
+
+def test_wifi_password_rejects_short_password():
+    result = set_wifi_password("short")
+    assert result.returncode != 0, "a 5 character password was accepted"
+    assert "8 to 63 characters" in result.stderr, result.stderr
+    assert_equal(ssh("uci get wireless.ap.disabled").strip(), "1", "wireless.ap.disabled")
+
+
+def test_wifi_access_point_after_setting_password():
+    result = set_wifi_password(PASSWORD)
+    assert_equal(result.returncode, 0, f"set-wifi-password exit code ({result.stderr})")
+    wait_until(access_point_up, 120, 3, "the access point")
+    assert f"country {EXPECT['wifi']['country']}" in ssh("iw reg get"), ssh("iw reg get")
+    ap = named_section(export("wireless"), "ap")["options"]
+    assert_equal(ap.get("ssid"), EXPECT["wifi"]["ssid"], "SSID")
+    assert_equal(ap.get("encryption"), EXPECT["wifi"]["encryption"], "encryption")
+
+
+def test_wifi_client_connects_with_wpa3():
+    status = connect_station("sae", PASSWORD)
+    assert status is not None, "WPA3 client did not connect"
+    assert_equal(status.get("key_mgmt"), "SAE", "key management")
+    assert_equal(status.get("ssid"), EXPECT["wifi"]["ssid"], "SSID")
+
+
+def test_wifi_client_connects_with_wpa2():
+    status = connect_station("psk2", PASSWORD)
+    assert status is not None, "WPA2 client did not connect"
+    assert_equal(status.get("key_mgmt"), "WPA2-PSK", "key management")
+
+
+def test_wifi_client_with_wrong_password_is_rejected():
+    status = connect_station("sae", "not the right password", timeout=45)
+    assert status is None, f"connected with a wrong password: {status}"
+
+
+# --- upgrade keeping the settings ---------------------------------------------
+
+DRIFT = """\
+set -e
+uci set system.@system[0].hostname=drifted
+uci set network.wan.proto=static
+uci set dropbear.main.PasswordAuth=on
+uci add firewall rule > /dev/null
+uci set firewall.@rule[-1].name=Stale-Rule
+uci set firewall.@rule[-1].src=wan
+uci set firewall.@rule[-1].target=ACCEPT
+uci set wireless.stale=wifi-iface
+uci set wireless.stale.device=radio0
+uci set wireless.stale.mode=ap
+uci commit
+echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDriftDriftDriftDriftDriftDriftDriftDriftDrift stale' >> /etc/dropbear/authorized_keys
+"""
+
+# What the first boot after `sysupgrade` does: the kept configuration is
+# restored (preinit), then all uci-defaults scripts of the new image run
+# (etc/init.d/boot). malta has no sysupgrade support, so both steps are done
+# by hand on a freshly flashed machine, using OpenWrt's own code.
+APPLY_UPGRADE = """\
+set -e
+sysupgrade -r /tmp/backup.tgz
+rm -rf /etc/uci-defaults && mkdir /etc/uci-defaults && cp /rom/etc/uci-defaults/* /etc/uci-defaults/
+eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
+set +e
+uci_apply_defaults
+"""
+
+
+def test_upgrade_keeps_wifi_password_and_restores_settings():
+    ssh(DRIFT)
+    backup = STATE["ssh"].run("sysupgrade -b /tmp/backup.tgz >/dev/null && cat /tmp/backup.tgz",
+                              stdin=b"").stdout
+    STATE["machine"].stop()
+
+    machine, upgraded = boot_router("upgraded")
+    upgraded.run("cat > /tmp/backup.tgz", stdin=backup)
+    upgraded(APPLY_UPGRADE)
+    mark = machine.console.position()
+    upgraded.run("reboot", check=False)
+    machine.console.wait_for(r"Please press Enter to activate this console", 900, mark)
+    upgraded.wait(timeout=900)
+
+    assert_equal(ssh("uname -n").strip(), EXPECT["hostname"], "hostname")
+    assert_equal(export("firewall"), EXPECT["firewall"], "firewall configuration")
+    assert_equal(export("dropbear"), EXPECT["dropbear"], "dropbear configuration")
+    assert_equal(ssh("cat /etc/dropbear/authorized_keys").splitlines(),
+                 EXPECT["authorizedKeys"] + [TEST_PUBLIC_KEY], "authorized_keys")
+    assert_equal(named_section(export("network"), "wan")["options"], BOARD["wan"], "network.wan")
+
+    wireless = export("wireless")
+    assert_equal([s["name"] for s in sections_of_type(wireless, "wifi-iface")], ["ap"], "wifi-ifaces")
+    ap = named_section(wireless, "ap")["options"]
+    assert_equal(ap.get("key"), PASSWORD, "Wi-Fi password")
+    assert_equal(ap.get("disabled"), "0", "wireless.ap.disabled")
+    wait_until(access_point_up, 120, 3, "the access point after the upgrade")
+
+
+ALL_TESTS = [
+    test_boots_and_applies_configuration,
+    test_hostname_and_timezone,
+    test_ssh_uses_post_quantum_key_exchange_and_ed25519,
+    test_ssh_sntrup761_key_exchange_works,
+    test_ssh_password_login_is_disabled,
+    test_ssh_rejects_unknown_key,
+    test_ssh_listens_only_on_lan,
+    test_ssh_not_reachable_from_lte_side,
+    test_dns_answers_on_lan,
+    test_dns_uses_carrier_dns_servers,
+    test_firewall_blocks_dns_from_lte_side,
+    test_firewall_configuration,
+    test_firewall_rules_loaded,
+    test_wifi_is_off_without_password,
+    test_lan_client_gets_address_dns_ipv6_and_internet,
+    test_wifi_password_rejects_short_password,
+    test_wifi_access_point_after_setting_password,
+    test_wifi_client_connects_with_wpa3,
+    test_wifi_client_connects_with_wpa2,
+    test_wifi_client_with_wrong_password_is_rejected,
+    test_upgrade_keeps_wifi_password_and_restores_settings,
+]
+
+
+def selected_tests(names):
+    """All tests, or the boot test plus the named ones (for debugging)."""
+    if not names:
+        return ALL_TESTS
+    unknown = set(names) - {t.__name__ for t in ALL_TESTS}
+    assert not unknown, f"unknown tests: {sorted(unknown)}"
+    return [ALL_TESTS[0], *[t for t in ALL_TESTS[1:] if t.__name__ in names]]
+
+
+if __name__ == "__main__":
+    try:
+        run_tests(selected_tests(sys.argv[2:]))
+    finally:
+        if "machine" in STATE:
+            STATE["machine"].stop()

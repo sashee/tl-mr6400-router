@@ -1,0 +1,312 @@
+"""Emulated first boot of the real router image.
+
+The root filesystem of the TL-MR6400 image is unpacked and OpenWrt's own
+first boot steps run in it under proot + qemu-mipsel: board detection for
+tplink,tl-mr6400-v5, config_generate and all uci-defaults scripts. The
+resulting configuration is compared with the spec. A second scenario does the
+same after restoring a configuration backup created by the image's own
+`sysupgrade -b`, which is what a configuration-keeping upgrade does.
+
+Only `wifi config` is replaced: it needs the radio hardware, so the section
+it would generate for the MT7628 radio is written directly.
+
+Usage: firstboot_test.py CONFIG.json
+"""
+
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+
+from harness import (  # noqa: E402
+    assert_equal,
+    assert_options,
+    named_section,
+    parse_uci_export,
+    run_tests,
+    sections_of_type,
+)
+from rootfs import extract_rootfs  # noqa: E402
+
+CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
+EXPECT = CONFIG["expectations"]
+BOARD = EXPECT["boards"]["tl-mr6400-v5"]
+IMAGE = next(pathlib.Path(CONFIG["image"]).glob("*-squashfs-sysupgrade.bin"))
+WORK = pathlib.Path(tempfile.mkdtemp())
+
+# What `wifi config` generates for the MT7628 radio (lib/wifi/mac80211.uc).
+WIRELESS_DEFAULTS = """\
+config wifi-device 'radio0'
+	option type 'mac80211'
+	option path 'platform/10300000.wmac'
+	option band '2g'
+	option channel 'auto'
+	option htmode 'HT20'
+	option country ''
+	option num_global_macaddr ''
+
+config wifi-iface 'default_radio0'
+	option device 'radio0'
+	option network 'lan'
+	option mode 'ap'
+	option ssid 'OpenWrt'
+	option encryption 'none'
+	option key ''
+	option disabled '1'
+"""
+
+# preinit (config restore, config_generate) and boot (uci_apply_defaults)
+# of base-files, using the image's own scripts wherever possible.
+FIRST_BOOT = """\
+set -e
+mkdir -p /tmp/sysinfo /tmp/.uci /var/lock /var/run /var/state /tmp/resolv.conf.d
+echo 'tplink,tl-mr6400-v5' > /tmp/sysinfo/board_name
+echo 'TP-Link TL-MR6400 v5' > /tmp/sysinfo/model
+
+# lib/preinit/80_mount_root: restore a kept configuration
+if [ -f /sysupgrade.tgz ]; then
+  cd / && tar xzf /sysupgrade.tgz && rm /sysupgrade.tgz
+fi
+
+# lib/preinit/82_config_generate
+if [ ! -f /etc/board.json ]; then
+  /bin/board_detect /tmp/board.json
+  mv /tmp/board.json /etc/board.json
+  /bin/config_generate > /dev/null
+fi
+
+# etc/init.d/boot: wifi config (needs the radio, emulated)
+[ -s /etc/config/wireless ] || cat /wireless-defaults > /etc/config/wireless
+
+# etc/init.d/boot: uci_apply_defaults, taken from the image. boot() does
+# not use `set -e`, and the scripts must not inherit it.
+eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
+set +e
+uci_apply_defaults
+"""
+
+
+def fresh_rootfs(name):
+    root = extract_rootfs(IMAGE, WORK / name, CONFIG["unsquashfs"])
+    (root / "wireless-defaults").write_text(WIRELESS_DEFAULTS)
+    return root
+
+
+def sh(root, script, stdin=None):
+    """Run a shell script inside the router's root filesystem."""
+    result = subprocess.run(
+        [
+            CONFIG["proot"], "-q", CONFIG["qemu"], "-r", str(root), "-w", "/",
+            "-b", "/nix", "-b", "/proc", "-b", "/dev",
+            "/bin/sh", "-c", "export PATH=/usr/sbin:/usr/bin:/sbin:/bin; " + script,
+        ],
+        input=stdin, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"script failed ({result.returncode}):\n{script}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}")
+    return result.stdout
+
+
+def export(root, config):
+    return parse_uci_export(sh(root, f"uci export {config}"))
+
+
+def first_boot(root):
+    print(sh(root, FIRST_BOOT), end="")
+    left = sorted(p.name for p in (root / "etc/uci-defaults").iterdir())
+    print(f"uci-defaults scripts that did not succeed (kept for the next boot): {left}")
+    script = pathlib.PurePath(EXPECT["scriptPath"]).name
+    assert script not in left, f"{script} failed, see the output above"
+
+
+# --- shared assertions -----------------------------------------------------
+
+def check_system(root):
+    system = sections_of_type(export(root, "system"), "system")
+    assert_equal(len(system), 1, "number of system sections")
+    assert_options(system[0], {
+        "hostname": EXPECT["hostname"],
+        "timezone": EXPECT["timezone"],
+        "zonename": EXPECT["timezone"],
+    }, "system")
+
+
+def check_network(root):
+    network = export(root, "network")
+    vlans = sections_of_type(network, "switch_vlan")
+    assert_equal([(v["options"]["vlan"], v["options"]["ports"]) for v in vlans],
+                 [("1", "0 1 2 3 6t")], "switch VLANs (all four jacks on the LAN)")
+    assert_options(named_section(network, "lan"), {
+        "proto": "static", "ipaddr": "192.168.1.1", "netmask": "255.255.255.0",
+    }, "network.lan")
+    wan = named_section(network, "wan")
+    assert_equal(wan["options"], BOARD["wan"], "network.wan (LTE)")
+    assert not [s for s in network if s["name"] == "wan6"], "network.wan6 must not exist"
+
+
+def check_firewall(root):
+    assert_equal(export(root, "firewall"), EXPECT["firewall"], "firewall configuration")
+
+
+def check_dropbear(root):
+    assert_equal(export(root, "dropbear"), EXPECT["dropbear"], "dropbear configuration")
+    keys = (root / "etc/dropbear/authorized_keys").read_text().splitlines()
+    assert_equal(keys, EXPECT["authorizedKeys"], "authorized_keys")
+
+
+def check_wireless(root, key):
+    wireless = export(root, "wireless")
+    radio = named_section(wireless, "radio0")
+    assert_options(radio, {"country": EXPECT["wifi"]["country"], "band": "2g"}, "radio0")
+    assert "disabled" not in radio["options"], "radio0 must not be disabled"
+    ifaces = sections_of_type(wireless, "wifi-iface")
+    assert_equal([i["name"] for i in ifaces], ["ap"], "wifi-iface sections")
+    expected = {
+        "device": "radio0", "network": "lan", "mode": "ap",
+        "ssid": EXPECT["wifi"]["ssid"], "encryption": EXPECT["wifi"]["encryption"],
+        "disabled": "0" if key else "1",
+    }
+    if key:
+        expected["key"] = key
+    assert_equal(ifaces[0]["options"], expected, "wireless.ap")
+
+
+# --- scenario 1: first boot after flashing ---------------------------------
+
+FIRST = {}
+
+
+def test_first_boot_succeeds():
+    FIRST["root"] = fresh_rootfs("first")
+    first_boot(FIRST["root"])
+
+
+def test_first_boot_system():
+    check_system(FIRST["root"])
+
+
+def test_first_boot_network_and_lte():
+    check_network(FIRST["root"])
+
+
+def test_first_boot_firewall():
+    check_firewall(FIRST["root"])
+
+
+def test_first_boot_ssh():
+    check_dropbear(FIRST["root"])
+
+
+def test_first_boot_wifi_is_off_without_password():
+    check_wireless(FIRST["root"], key=None)
+
+
+def test_second_boot_keeps_configuration():
+    """uci-defaults scripts that failed run again on the next boot; none of
+    them may undo the configuration."""
+    root = FIRST["root"]
+    first_boot(root)
+    check_system(root)
+    check_network(root)
+    check_firewall(root)
+    check_dropbear(root)
+    check_wireless(root, key=None)
+
+
+# --- scenario 2: upgrade keeping the configuration --------------------------
+
+PASSWORD = "correct horse battery staple"
+UPGRADED = {}
+
+# Settings changed by hand on the running router before the upgrade; the
+# upgrade must undo all of them except the Wi-Fi password.
+DRIFT = """\
+set -e
+uci set system.@system[0].hostname=drifted
+uci set network.wan.apn=other
+uci set dropbear.main.PasswordAuth=on
+uci add firewall rule > /dev/null
+uci set firewall.@rule[-1].name=Stale-Rule
+uci set firewall.@rule[-1].src=wan
+uci set firewall.@rule[-1].target=ACCEPT
+uci set wireless.stale=wifi-iface
+uci set wireless.stale.device=radio0
+uci set wireless.stale.mode=ap
+uci commit
+echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDriftDriftDriftDriftDriftDriftDriftDriftDrift stale' >> /etc/dropbear/authorized_keys
+"""
+
+
+def test_wifi_password_helper_enables_access_point():
+    root = FIRST["root"]
+    # `wifi reload` needs the running system; stub it out.
+    sh(root, "mkdir -p /tmp/stub && printf '#!/bin/sh\\n' > /tmp/stub/wifi && chmod +x /tmp/stub/wifi")
+    sh(root, "PATH=/tmp/stub:$PATH wifi-password", stdin=PASSWORD + "\n")
+    check_wireless(root, key=PASSWORD)
+
+
+def test_wifi_password_helper_rejects_short_password():
+    root = FIRST["root"]
+    try:
+        sh(root, "PATH=/tmp/stub:$PATH wifi-password", stdin="short\n")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("a 5 character password was accepted")
+    check_wireless(root, key=PASSWORD)
+
+
+def test_upgrade_keeping_settings_succeeds():
+    old = FIRST["root"]
+    sh(old, DRIFT)
+    sh(old, "sysupgrade -b /tmp/backup.tgz")
+    new = fresh_rootfs("upgraded")
+    shutil.copy(old / "tmp/backup.tgz", new / "sysupgrade.tgz")
+    first_boot(new)
+    UPGRADED["root"] = new
+
+
+def test_upgrade_keeps_wifi_password():
+    check_wireless(UPGRADED["root"], key=PASSWORD)
+
+
+def test_upgrade_restores_system():
+    check_system(UPGRADED["root"])
+
+
+def test_upgrade_restores_network_and_lte():
+    check_network(UPGRADED["root"])
+
+
+def test_upgrade_restores_firewall():
+    check_firewall(UPGRADED["root"])
+
+
+def test_upgrade_restores_ssh():
+    check_dropbear(UPGRADED["root"])
+
+
+if __name__ == "__main__":
+    run_tests([
+        test_first_boot_succeeds,
+        test_first_boot_system,
+        test_first_boot_network_and_lte,
+        test_first_boot_firewall,
+        test_first_boot_ssh,
+        test_first_boot_wifi_is_off_without_password,
+        test_second_boot_keeps_configuration,
+        test_wifi_password_helper_enables_access_point,
+        test_wifi_password_helper_rejects_short_password,
+        test_upgrade_keeping_settings_succeeds,
+        test_upgrade_keeps_wifi_password,
+        test_upgrade_restores_system,
+        test_upgrade_restores_network_and_lte,
+        test_upgrade_restores_firewall,
+        test_upgrade_restores_ssh,
+    ])
