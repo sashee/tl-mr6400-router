@@ -36,7 +36,7 @@ EXERCISED = [
     "usr/sbin/dropbear",
     "usr/sbin/nft",
     "usr/sbin/odhcpd",
-    "usr/sbin/wpad",
+    "usr/sbin/hostapd",
 ]
 
 

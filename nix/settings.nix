@@ -31,6 +31,9 @@
     "uclient-fetch" # no outgoing HTTPS connections
     "ca-bundle"
     "libustream-mbedtls"
+    # The router never connects to Wi-Fi as a client: hostapd alone instead
+    # of hostapd + wpa_supplicant (nix/images.nix).
+    "wpad-basic-mbedtls"
   ];
 
   # Packages that must never end up in the image, whatever pulls them in.
@@ -47,5 +50,8 @@
     "uclient-fetch"
     "ca-bundle"
     "libustream-mbedtls"
+    # wpa_supplicant, alone or with hostapd
+    "wpad-basic-mbedtls"
+    "wpa-supplicant-mbedtls"
   ];
 }

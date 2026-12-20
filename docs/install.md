@@ -82,7 +82,7 @@ once on the real router:
 - [ ] Wi-Fi: after setting the password, a client connects with WPA3 and an
       older one with WPA2; `iw reg get` shows `country HU`
 - [ ] the services run in their sandboxes on the router's own kernel:
-      `ps w | grep ujail` lists hostapd, wpa_supplicant, ntpd and dnsmasq,
+      `ps w | grep ujail` lists hostapd, ntpd and dnsmasq,
       and `logread | grep -i jail` shows no errors
 - [ ] `nix run .#deploy` upgrades and the Wi-Fi password survives
 

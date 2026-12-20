@@ -78,6 +78,13 @@ def test_no_package_manager():
         assert not (ROOT / path).exists(), f"{path} is in the image"
 
 
+def test_no_wifi_client():
+    """The router never connects to Wi-Fi as a client."""
+    clients = sorted(p for p in MANIFEST if p.startswith(("wpad", "wpa-supplicant")))
+    assert not clients, f"Wi-Fi client packages in image: {clients}"
+    assert not os.path.lexists(ROOT / "usr/sbin/wpa_supplicant"), "wpa_supplicant is in the image"
+
+
 def test_required_packages_are_present():
     missing = sorted(set(EXPECT["requiredPackages"]) - MANIFEST.keys())
     assert not missing, f"packages missing from image (a failed install is ignored by the builder): {missing}"
@@ -156,6 +163,7 @@ if __name__ == "__main__":
         test_removed_packages_are_absent,
         test_no_web_interface,
         test_no_package_manager,
+        test_no_wifi_client,
         test_required_packages_are_present,
         test_dropbear_is_built_with_the_required_options,
         test_dropbear_supports_ed25519_and_post_quantum_kex,

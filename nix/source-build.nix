@@ -83,10 +83,12 @@ let
     "# CONFIG_KERNEL_NET_NS is not set"
   ];
 
-  # The default packages with dropbear's options and the sandboxes, plus an
-  # ImageBuilder that carries all built packages (CONFIG_IB_STANDALONE, the
-  # default). The images remove the packages they do not want.
-  platformOptions = map (o: "CONFIG_${o}=y") dropbearOptions ++ sandboxOptions ++ [ "CONFIG_IB=y" ];
+  # The default packages with dropbear's options and the sandboxes, the
+  # Wi-Fi access point without wpa_supplicant, plus an ImageBuilder that
+  # carries all built packages (CONFIG_IB_STANDALONE, the default). The images
+  # remove the packages they do not want.
+  platformOptions = map (o: "CONFIG_${o}=y") dropbearOptions ++ sandboxOptions
+    ++ [ "CONFIG_PACKAGE_hostapd-basic-mbedtls=m" "CONFIG_IB=y" ];
 
   fhs = pkgs.runCommand "openwrt-build-fhs" { } ''
     mkdir -p $out/bin $out/usr/bin
@@ -318,11 +320,17 @@ let
       passthru = { inherit sources machine; } // passthru;
     });
 
-  # Packages the VM tests need on the QEMU machine: Wi-Fi client status, a
-  # bridge filter for the LAN client test, and the network card QEMU
-  # emulates (its pcnet, malta's default, loses short frames such as ARP
-  # between two VMs).
-  qemuTestPackages = [ "hostapd-utils" "wpa-cli" "kmod-nft-bridge" "kmod-e1000" ];
+  # Packages the VM tests need on the QEMU machine: the Wi-Fi client (which
+  # the router does not have) and its status, a bridge filter for the LAN
+  # client test, and the network card QEMU emulates (its pcnet, malta's
+  # default, loses short frames such as ARP between two VMs).
+  qemuTestPackages = [
+    "wpa-supplicant-mbedtls"
+    "hostapd-utils"
+    "wpa-cli"
+    "kmod-nft-bridge"
+    "kmod-e1000"
+  ];
 
   platforms = {
     router = mkPlatform {
@@ -349,7 +357,7 @@ let
           "# CONFIG_DROPBEAR_ECDSA is not set"
         ];
       # mac80211-hwsim, the simulated radios, selects 802.11ax and 802.11be
-      # support, which changes how wpad is compiled (the only package that
+      # support, which changes how hostapd is compiled (the only package that
       # reads these options); compile it as for the router.
       makeFlags = "CONFIG_DRIVER_11AX_SUPPORT= CONFIG_DRIVER_11BE_SUPPORT=";
       passthru.testPackages = qemuTestPackages;

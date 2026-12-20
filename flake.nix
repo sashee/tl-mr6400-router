@@ -3,8 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    # The newest commit of OpenWrt's 25.12 release branch, which carries the
-    # fixes released since 25.12.6. Moved by `nix flake update`.
+    # The newest commit of the newest OpenWrt release branch whose YY.MM.0
+    # is out (spec/requirements.md), which carries the fixes since its last
+    # point release. Moved by `nix flake update`; the nightly CI switches it
+    # to the next release branch (.github/scripts/release-bump.sh).
     openwrt = {
       url = "github:openwrt/openwrt/openwrt-25.12";
       flake = false;

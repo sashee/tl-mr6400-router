@@ -9,10 +9,14 @@
 let
   removals = map (p: "-${p}");
   inherit (sourceBuild) platforms;
-  # Runs the services in the sandboxes OpenWrt defines for them (a default
-  # package only where the kernel has namespaces by default, so not on the
-  # router).
-  addedPackages = [ "procd-ujail" ];
+  addedPackages = [
+    # The Wi-Fi access point without wpa_supplicant (see removedPackages).
+    "hostapd-basic-mbedtls"
+    # Runs the services in the sandboxes OpenWrt defines for them (a default
+    # package only where the kernel has namespaces by default, so not on the
+    # router).
+    "procd-ujail"
+  ];
 
   # Throwaway key that lets the VM tests log in. Only in the QEMU image.
   testKey = pkgs.runCommand "openwrt-test-ssh-key" { nativeBuildInputs = [ pkgs.openssh ]; } ''

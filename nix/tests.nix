@@ -28,7 +28,7 @@ let
       "dnsmasq"
       "firewall4"
       "odhcpd-ipv6only"
-      "wpad-basic-mbedtls"
+      "hostapd-basic-mbedtls"
       "kmod-mt7603"
       "swconfig"
       "uqmi"

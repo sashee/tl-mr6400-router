@@ -1,9 +1,10 @@
 # OpenWrt for the TP-Link TL-MR6400 v5
 
-A Nix flake that builds an OpenWrt 25.12 image for the TL-MR6400 v5 (v5.3
-included) with the whole configuration baked in: the newest commit of
-OpenWrt's `openwrt-25.12` release branch, which carries the fixes released
-since 25.12.6. Requirements are in
+A Nix flake that builds an OpenWrt image for the TL-MR6400 v5 (v5.3
+included) with the whole configuration baked in: the newest commit of the
+newest OpenWrt release branch (`openwrt-YY.MM`, see `flake.nix`) whose
+YY.MM.0 is out, which carries the fixes since its last point release.
+Requirements are in
 [spec/requirements.md](spec/requirements.md).
 
 - First installation: [docs/install.md](docs/install.md)
@@ -47,8 +48,8 @@ Both `nix run` commands take an optional SSH target, default
   OpenWrt leaves out on small-flash devices.
 - **Service sandboxes**: `procd-ujail` and the kernel's mount, PID, IPC and
   UTS namespaces (off by default on small-flash devices) switch on the
-  sandboxes OpenWrt defines: hostapd and wpa_supplicant run as user
-  `network` with only network capabilities; ntpd as user `ntp` with only
+  sandboxes OpenWrt defines: hostapd runs as user `network` with only
+  network capabilities; ntpd as user `ntp` with only
   clock and port capabilities, in its own filesystem view and PID
   namespace; dnsmasq in its own filesystem view and PID namespace. User and
   network namespaces stay off. Cost: about 27 KiB of flash.
@@ -62,8 +63,11 @@ Both `nix run` commands take an optional SSH target, default
   forwards the broker's socket). The router's binary only changes with a new
   image, so after a change to the protocol between mcp-register and the
   broker, deploy a new image.
-- **Removed packages**: package manager, PPP, HTTPS client libraries
-  (`nix/settings.nix`). No web interface.
+- **Removed packages**: package manager, PPP, HTTPS client libraries,
+  wpa_supplicant (`nix/settings.nix`): the access point runs on
+  `hostapd-basic-mbedtls` instead of OpenWrt's default `wpad-basic-mbedtls`
+  (hostapd and wpa_supplicant in one program), 128 KiB more free flash. No
+  web interface.
 - **Configuration**: `nix/settings.nix` holds the values from the spec;
   `nix/router-config.nix` turns them into a uci-defaults script that runs on
   the first boot after every flash or upgrade.
@@ -133,12 +137,14 @@ GitHub Actions (`.github/`):
   runner. Nothing is cached between runs or runners, so every one of them
   builds OpenWrt from source.
 - `update-flake.yml`: nightly, moves nixpkgs to the newest stable NixOS
-  release (or the newest commit of the current one), OpenWrt to the newest
-  commit of its release branch and dotfiles to the newest commit of master,
-  commits that, runs the same checks on the commit, and pushes exactly that
-  commit to the default branch if they all pass. The commit reaches the
-  other jobs as a git bundle (`.github/actions/candidate`), so its id stays
-  the same from the checks to the default branch.
+  release and OpenWrt to the newest release branch whose YY.MM.0 is out (or
+  each to the newest commit of its current one, see
+  `.github/scripts/release-bump.sh`), dotfiles to the newest commit of
+  master, commits that, runs the same checks on the commit, and pushes
+  exactly that commit to the default branch if they all pass. The commit
+  reaches the other jobs as a git bundle (`.github/actions/candidate`), so
+  its id stays the same from the checks to the default branch. A release
+  switch that fails the checks stalls every update until it is fixed.
 
 Building needs unprivileged user namespaces inside the Nix sandbox (the
 OpenWrt build runs in bubblewrap). Ubuntu restricts them with AppArmor; CI
@@ -149,7 +155,7 @@ lifts the restriction (`.github/actions/nix`), and on an Ubuntu machine
 
 ```
 flake.nix
-.github/                       CI: workflows, shared Nix setup, nixpkgs release bump
+.github/                       CI: workflows, shared Nix setup, release bumps
 nix/release.nix                the machines OpenWrt is built for
 nix/settings.nix               router settings from the spec
 nix/router-config.nix          settings -> uci-defaults script and files overlay
@@ -171,6 +177,10 @@ tests/                         test programs (Python, standard library only)
 `nix flake check -L` then rebuilds and tests everything. `nix flake update
 dotfiles` does the same for mcp-register.
 
-Moving to the next release series (26.x) is a deliberate step: change the
-branch of the `openwrt` input in `flake.nix`, review `nix/release.nix` and
-the build options in `nix/source-build.nix`, and run the checks.
+Once OpenWrt releases the next series (its `vYY.MM.0` tag exists), the
+nightly job also switches the `openwrt` input to that series' branch. If the
+checks fail on it, nothing is pushed and the nightly updates stall until the
+build is fixed on the new series: likely places are `nix/release.nix`, the
+build options and host compiler in `nix/source-build.nix` and the package
+lists in `nix/settings.nix`. `.github/scripts/release-bump.sh openwrt`
+does the switch locally.
