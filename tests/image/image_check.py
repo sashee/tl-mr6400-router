@@ -6,6 +6,8 @@ Usage: image_check.py CONFIG.json
 import json
 import os
 import pathlib
+import re
+import subprocess
 import sys
 import tempfile
 
@@ -108,6 +110,26 @@ def test_wifi_password_helper_is_executable():
     assert os.access(ROOT / "usr/sbin/wifi-password", os.X_OK)
 
 
+def test_mcp_register_is_a_position_independent_executable():
+    """mcp-register is a PIE for the router's CPU whose dynamic loader and
+    libraries are in the image."""
+    path = ROOT / "usr/bin/mcp-register"
+    assert os.access(path, os.X_OK), f"{path} is not executable"
+    elf = subprocess.run(
+        [CONFIG["readelf"], "--file-header", "--program-headers", "--dynamic", "--wide", str(path)],
+        capture_output=True, text=True, check=True).stdout
+    assert re.search(r"^\s*Type:\s+DYN ", elf, re.M), "mcp-register is not position-independent"
+    assert re.search(r"^\s*Machine:\s+MIPS", elf, re.M), "mcp-register is not a MIPS program"
+    interpreter = re.search(r"program interpreter: (\S+)\]", elf).group(1)
+    libraries = re.findall(r"\(NEEDED\)\s+Shared library: \[(\S+)\]", elf)
+    # Where musl's loader finds the libraries.
+    candidates = [[interpreter], *([f"/lib/{lib}", f"/usr/lib/{lib}"] for lib in libraries)]
+    missing = [paths[0] for paths in candidates
+               if not any(os.path.lexists(ROOT / p.lstrip("/")) for p in paths)]
+    assert not missing, f"not in the image: {missing}"
+    print(f"mcp-register is {path.stat().st_size} bytes, needs {interpreter} and {libraries}")
+
+
 if __name__ == "__main__":
     run_tests([
         test_image_fits_in_flash,
@@ -120,4 +142,5 @@ if __name__ == "__main__":
         test_dropbear_supports_ed25519_and_post_quantum_kex,
         test_configuration_script_is_installed,
         test_wifi_password_helper_is_executable,
+        test_mcp_register_is_a_position_independent_executable,
     ])

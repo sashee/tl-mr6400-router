@@ -37,6 +37,7 @@ from harness import (  # noqa: E402
     sections_of_type,
 )
 from machine import Machine, Ssh, free_port, wait_until  # noqa: E402
+import mcp  # noqa: E402
 
 CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
 EXPECT = CONFIG["expectations"]
@@ -250,6 +251,67 @@ def test_ssh_listens_only_on_lan():
 def test_ssh_not_reachable_from_lte_side():
     result = Ssh(KEY, PORTS["wan_ssh"]).run("true", check=False, timeout=60)
     assert result.returncode != 0, "SSH works from the LTE side"
+
+
+# --- mcp-register -------------------------------------------------------------
+
+def test_mcp_register_is_on_the_path():
+    assert_equal(ssh("command -v mcp-register").strip(), "/usr/bin/mcp-register",
+                 "mcp-register on the PATH")
+
+
+def test_mcp_register_keeps_its_error_messages():
+    """Runs before anything forwards a broker socket to the router."""
+    result = STATE["ssh"].run("mcp-register --prefix true", check=False)
+    assert result.returncode != 0, "mcp-register succeeded without a broker"
+    assert "Error: no broker at /tmp/host-tools-mcp/broker.sock" in result.stderr, result.stderr
+    result = STATE["ssh"].run("mcp-register --prefix", check=False)
+    assert "Error: --prefix needs a command" in result.stderr, result.stderr
+
+
+def test_mcp_register_works_through_ssh_mcp():
+    """What the laptop does: ssh-mcp forwards the broker's socket to the
+    router, mcp-register registers a command there as a tool, and the agents'
+    MCP server calls it. Both ways of registering, calls with and without a
+    terminal."""
+    tmpdir = pathlib.Path(tempfile.mkdtemp(dir=WORK))
+    log = open(WORK / "ssh-mcp.log", "w")
+    server = mcp.McpServer(CONFIG["mcpServer"], tmpdir)
+    broker = mcp.start_broker(CONFIG["mcpBroker"], tmpdir)
+    ssh_args = Ssh(KEY, PORTS["lan_ssh"]).args()[1:]
+    sessions = []
+    try:
+        # A prefix: the caller appends the arguments.
+        sessions.append(mcp.ssh_mcp(CONFIG["sshMcp"], ssh_args, "mcp-register --prefix sh -c",
+                                    tmpdir, log))
+        prefix_tool = server.wait_for_new_tool(set())
+        assert_equal(prefix_tool, "sh_c", "tool registered for `sh -c`")
+        check_terminal = "uname -m; [ -t 1 ] && echo terminal || echo no terminal"
+        plain = server.call(prefix_tool, args=[check_terminal])
+        assert_equal(plain["structuredContent"],
+                     {"exitCode": 0, "stdout": "mips\nno terminal", "stderr": ""}, "plain call")
+        pty = server.call(prefix_tool, args=[check_terminal], vt=True)
+        assert_equal(pty["structuredContent"]["stdout"], "mips\nterminal", "call in a terminal")
+
+        # A fixed command, read from stdin.
+        sessions.append(mcp.ssh_mcp(CONFIG["sshMcp"], ssh_args, "mcp-register",
+                                    tmpdir, log, stdin="cat /proc/sys/kernel/hostname"))
+        fixed_tool = server.wait_for_new_tool({prefix_tool})
+        fixed = server.call(fixed_tool)
+        assert_equal(fixed["structuredContent"],
+                     {"exitCode": 0, "stdout": EXPECT["hostname"], "stderr": ""}, "fixed command")
+    except BaseException:
+        log.flush()
+        print(f"ssh-mcp output:\n{(WORK / 'ssh-mcp.log').read_text()}")
+        raise
+    finally:
+        for session in sessions:
+            session.kill()
+            session.wait()
+        broker.kill()
+        broker.wait()
+        server.stop()
+        log.close()
 
 
 # --- DNS and firewall ---------------------------------------------------------
@@ -566,6 +628,9 @@ ALL_TESTS = [
     test_ssh_rejects_unknown_key,
     test_ssh_listens_only_on_lan,
     test_ssh_not_reachable_from_lte_side,
+    test_mcp_register_is_on_the_path,
+    test_mcp_register_keeps_its_error_messages,
+    test_mcp_register_works_through_ssh_mcp,
     test_dns_answers_on_lan,
     test_dns_uses_carrier_dns_servers,
     test_firewall_blocks_dns_from_lte_side,

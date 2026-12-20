@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "dotfiles": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797772677,
+        "narHash": "sha256-SP9RkMbMeZfZIX4mHicSQDlKVbTLwzPyGMqiafDIFhM=",
+        "owner": "sashee",
+        "repo": "dotfiles",
+        "rev": "a6a840e856b90be9e5381c33f43d634f59672fda",
+        "type": "github"
+      },
+      "original": {
+        "owner": "sashee",
+        "repo": "dotfiles",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1797719385,
@@ -35,6 +51,7 @@
     },
     "root": {
       "inputs": {
+        "dotfiles": "dotfiles",
         "nixpkgs": "nixpkgs",
         "openwrt": "openwrt"
       }

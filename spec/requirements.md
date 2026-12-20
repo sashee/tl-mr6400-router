@@ -24,7 +24,7 @@
 ## System
 
 * hostname: `TP-Link-674C`
-* OpenWRT 25.12.6
+* OpenWRT 25.12
 * timezone is UTC
 * carrier DNS
 
@@ -52,6 +52,10 @@
 ## mcp-register
 
 * the `mcp-register` binary coming from `https://github.com/sashee/dotfiles`
+    * follows the master branch
 * on the PATH
+* usable through `ssh-mcp` from the same repo
 * optimized for flash size
     * stays PIE executable
+    * keeps its error messages
+    * panic can abort immediately

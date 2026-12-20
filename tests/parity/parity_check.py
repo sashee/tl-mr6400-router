@@ -40,6 +40,14 @@ EXERCISED = [
 ]
 
 
+# Programs the images add outside packages (the files overlay), the same for
+# both machines.
+ADDED = [
+    "usr/bin/mcp-register",
+    "usr/sbin/wifi-password",
+]
+
+
 def target_specific(package):
     """Packages that differ between targets by design, so not compared:
     the kernel and its modules (different kernels), base-files (the
@@ -87,6 +95,13 @@ def test_exercised_programs_are_in_both_images():
     assert not any(missing.values()), f"missing programs: {missing}"
 
 
+def test_added_programs_are_identical():
+    differing = [p for p in ADDED
+                 if not (ROUTER_ROOT / p).is_file()
+                 or fingerprint(ROUTER_ROOT / p) != fingerprint(QEMU_ROOT / p)]
+    assert not differing, f"added programs missing or different: {differing}"
+
+
 def test_shared_packages_have_the_same_versions():
     router = parse_manifest(only(CONFIG["router"], "*.manifest").read_text())
     qemu = parse_manifest(only(CONFIG["qemu"], "*.manifest").read_text())
@@ -111,6 +126,7 @@ def test_shared_packages_have_identical_files():
 if __name__ == "__main__":
     run_tests([
         test_exercised_programs_are_in_both_images,
+        test_added_programs_are_identical,
         test_shared_packages_have_the_same_versions,
         test_shared_packages_have_identical_files,
     ])

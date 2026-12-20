@@ -31,7 +31,8 @@ Both `nix run` commands take an optional SSH target, default
   |---|---|---|---|
   | `openwrt-toolchain` | host tools, cross toolchain | OpenWrt commit or nixpkgs change | ~30 min |
   | `openwrt-platform-router`, `openwrt-platform-qemu` | per machine: kernel, packages, an ImageBuilder with all of them | package selection or build options change | ~12 min each |
-  | `image`, `qemu-image` | a platform's ImageBuilder run with the package selection and the configuration | the settings change | ~20 s each |
+  | `image`, `qemu-image` | a platform's ImageBuilder run with the package selection and the configuration | the settings or mcp-register change | ~20 s each |
+| `mcp-register` | mcp-register for the router | the dotfiles commit changes (also needs the toolchain) | ~1 min |
 
   The QEMU machine of the VM tests (`malta`) has the router's CPU, so it
   shares the toolchain, and is built with the router's package options, so
@@ -44,6 +45,16 @@ Both `nix run` commands take an optional SSH target, default
   checked against the hash OpenWrt records for it.
 - **dropbear** is built with Ed25519, ML-KEM768 and sntrup761, which
   OpenWrt leaves out on small-flash devices.
+- **mcp-register** (`/usr/bin/mcp-register`), from the newest commit of the
+  master branch of [dotfiles](https://github.com/sashee/dotfiles) (flake
+  input `dotfiles`, `nix/mcp-register.nix`). Compiled for the router with
+  nixpkgs' Rust, including its standard library (the router's CPU has no
+  prebuilt one), and linked with OpenWrt's toolchain; optimized for size,
+  position-independent, with its error messages. From the laptop:
+  `ssh-mcp root@192.168.1.1 -- mcp-register --prefix …` (dotfiles' `ssh-mcp`
+  forwards the broker's socket). The router's binary only changes with a new
+  image, so after a change to the protocol between mcp-register and the
+  broker, deploy a new image.
 - **Removed packages**: package manager, PPP, HTTPS client libraries
   (`nix/settings.nix`). No web interface.
 - **Configuration**: `nix/settings.nix` holds the values from the spec;
@@ -78,10 +89,10 @@ So:
 
 | Check | What it does |
 |---|---|
-| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files. |
+| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image. |
 | `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps for `tplink,tl-mr6400-v5` under `proot` + `qemu-mipsel`: board detection, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b`. |
-| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
-| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, so that the `vm` check tests what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
+| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
+| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, the Wi-Fi password helper), so that the `vm` check tests what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
 
 To run a test outside the sandbox (e.g. while debugging):
 
@@ -115,8 +126,9 @@ GitHub Actions (`.github/`):
   runner. Nothing is cached between runs or runners, so every one of them
   builds OpenWrt from source.
 - `update-flake.yml`: nightly, moves nixpkgs to the newest stable NixOS
-  release (or the newest commit of the current one) and OpenWrt to the newest
-  commit of its release branch, runs the same checks on that, and pushes it
+  release (or the newest commit of the current one), OpenWrt to the newest
+  commit of its release branch and dotfiles to the newest commit of master,
+  runs the same checks on that, and pushes it
   to the default branch if they all pass.
 
 Building needs unprivileged user namespaces inside the Nix sandbox (the
@@ -129,7 +141,7 @@ lifts the restriction (`.github/actions/nix`), and on an Ubuntu machine
 ```
 flake.nix
 .github/                       CI: workflows, shared Nix setup, nixpkgs release bump
-nix/release.nix                pinned OpenWrt release: versions, URLs, hashes
+nix/release.nix                the machines OpenWrt is built for
 nix/settings.nix               router settings from the spec
 nix/router-config.nix          settings -> uci-defaults script and files overlay
 nix/uci.nix                    UCI rendering helpers
@@ -137,6 +149,7 @@ nix/source-build.nix           OpenWrt from source: toolchain, platforms, images
 nix/source-build-host-deps.py  sources the build needs that `make download` skips
 nix/source-build-record-download.py  stand-in downloader that records requests
 nix/images.nix                 router image and QEMU test image: packages, files
+nix/mcp-register.nix           mcp-register for the router; the laptop side for the tests
 nix/tests.nix                  test derivations
 nix/apps.nix                   deploy and set-wifi-password
 tests/                         test programs (Python, standard library only)
@@ -146,7 +159,8 @@ tests/                         test programs (Python, standard library only)
 
 `nix flake update openwrt` moves to the newest commit of the release branch
 (the nightly CI job does this, see above); nothing else needs changing.
-`nix flake check -L` then rebuilds and tests everything.
+`nix flake check -L` then rebuilds and tests everything. `nix flake update
+dotfiles` does the same for mcp-register.
 
 Moving to the next release series (26.x) is a deliberate step: change the
 branch of the `openwrt` input in `flake.nix`, review `nix/release.nix` and

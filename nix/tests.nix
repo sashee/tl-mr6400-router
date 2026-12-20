@@ -3,11 +3,12 @@
 #   image     static checks of the router image (size, packages, files)
 #   firstboot the router image's first boot and a settings-keeping upgrade,
 #             emulated with proot + qemu-user on its real root filesystem
-#   vm        the QEMU (malta) image booted in QEMU: SSH, firewall, LAN
-#             client (DHCP, DNS, IPv6, NAT), Wi-Fi (WPA2/WPA3) and upgrade
+#   vm        the QEMU (malta) image booted in QEMU: SSH, mcp-register through
+#             ssh-mcp, firewall, LAN client (DHCP, DNS, IPv6, NAT), Wi-Fi
+#             (WPA2/WPA3) and upgrade
 #   parity    the router and the QEMU image contain the same userland
 #             binaries, so the vm check tests what gets deployed
-{ pkgs, lib, uci, settings, routerConfig, release, images, dropbearOptions, apps }:
+{ pkgs, lib, uci, settings, routerConfig, release, images, dropbearOptions, apps, mcpLaptop }:
 
 let
   # Everything the tests compare against, derived from the same Nix values
@@ -63,6 +64,7 @@ in
       # The configuration the router image's packages were built with.
       buildConfig = "${images.router.platform}/nix-build-info/.config";
       unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
+      readelf = "${pkgs.binutils-unwrapped}/bin/readelf";
     };
   };
 
@@ -84,8 +86,11 @@ in
       qemu = "${pkgs.qemu}/bin/qemu-system-mipsel";
       testKey = "${images.testKey}/id_ed25519";
       testPublicKey = "${images.testKey}/id_ed25519.pub";
-      # The laptop-side command, run against the VM.
+      # The laptop-side commands, run against the VM.
       setWifiPassword = apps.set-wifi-password.program;
+      mcpServer = "${mcpLaptop.hostToolsMcp}/bin/host-tools-mcp";
+      mcpBroker = "${mcpLaptop.hostToolsMcp}/bin/host-tools-mcp-broker";
+      sshMcp = "${mcpLaptop.sshMcp}/bin/ssh-mcp";
     };
   };
 

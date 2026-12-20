@@ -1,10 +1,10 @@
 # The router image and the image of the QEMU machine the VM tests boot.
 #
 # Both are built from source (nix/source-build.nix), with the same
-# configuration script and package removals. The QEMU image differs where the
-# hardware differs (board network layout) and adds a test SSH key and the
-# test tooling.
-{ pkgs, settings, routerConfig, sourceBuild }:
+# configuration script, package removals and mcp-register binary. The QEMU
+# image differs where the hardware differs (board network layout) and adds a
+# test SSH key and the test tooling.
+{ pkgs, settings, routerConfig, sourceBuild, mcpRegister }:
 
 let
   removals = map (p: "-${p}");
@@ -15,6 +15,13 @@ let
     mkdir $out
     ssh-keygen -q -t ed25519 -N "" -C openwrt-vm-test -f $out/id_ed25519
   '';
+
+  # The files overlay: the configuration, plus mcp-register on the PATH.
+  files = args: pkgs.runCommand "openwrt-files-${args.board}" { } ''
+    cp -r ${routerConfig.files args} $out
+    chmod -R u+w $out
+    install -Dm0755 ${mcpRegister}/bin/mcp-register $out/usr/bin/mcp-register
+  '';
 in
 {
   inherit testKey;
@@ -23,7 +30,7 @@ in
     name = "router";
     platform = platforms.router;
     packages = removals settings.removedPackages;
-    files = routerConfig.files { board = "tl-mr6400-v5"; };
+    files = files { board = "tl-mr6400-v5"; };
   };
 
   qemu = sourceBuild.mkImage {
@@ -34,7 +41,7 @@ in
       # lacks namespaces); leave it out so services run the same way.
       removals (settings.removedPackages ++ [ "procd-ujail" ])
       ++ platforms.qemu.testPackages;
-    files = routerConfig.files {
+    files = files {
       board = "qemu";
       extraAuthorizedKeyFiles = [ "${testKey}/id_ed25519.pub" ];
     };
