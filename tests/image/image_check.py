@@ -98,6 +98,25 @@ def test_dropbear_supports_ed25519_and_post_quantum_kex():
         assert algorithm.encode() + b"\0" in binary, f"dropbear lacks {algorithm}"
 
 
+# What the services' sandboxes (procd jails, run by ujail) need from the
+# kernel, and the namespaces none of them needs, which stay off.
+SANDBOX_KERNEL_CONFIG = [
+    "CONFIG_NAMESPACES=y",
+    "CONFIG_UTS_NS=y",
+    "CONFIG_IPC_NS=y",
+    "CONFIG_PID_NS=y",
+    "# CONFIG_USER_NS is not set",
+    "# CONFIG_NET_NS is not set",
+]
+
+
+def test_kernel_supports_the_service_sandboxes():
+    config = pathlib.Path(CONFIG["kernelConfig"]).read_text().splitlines()
+    missing = [line for line in SANDBOX_KERNEL_CONFIG if line not in config]
+    assert not missing, f"not in the router kernel's configuration: {missing}"
+    assert os.access(ROOT / "sbin/ujail", os.X_OK), "ujail, which runs the sandboxes, is not in the image"
+
+
 def test_configuration_script_is_installed():
     script = ROOT / EXPECT["scriptPath"].lstrip("/")
     assert script.is_file(), f"{script} missing"
@@ -140,6 +159,7 @@ if __name__ == "__main__":
         test_required_packages_are_present,
         test_dropbear_is_built_with_the_required_options,
         test_dropbear_supports_ed25519_and_post_quantum_kex,
+        test_kernel_supports_the_service_sandboxes,
         test_configuration_script_is_installed,
         test_wifi_password_helper_is_executable,
         test_mcp_register_is_a_position_independent_executable,

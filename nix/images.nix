@@ -9,6 +9,10 @@
 let
   removals = map (p: "-${p}");
   inherit (sourceBuild) platforms;
+  # Runs the services in the sandboxes OpenWrt defines for them (a default
+  # package only where the kernel has namespaces by default, so not on the
+  # router).
+  addedPackages = [ "procd-ujail" ];
 
   # Throwaway key that lets the VM tests log in. Only in the QEMU image.
   testKey = pkgs.runCommand "openwrt-test-ssh-key" { nativeBuildInputs = [ pkgs.openssh ]; } ''
@@ -29,17 +33,14 @@ in
   router = sourceBuild.mkImage {
     name = "router";
     platform = platforms.router;
-    packages = removals settings.removedPackages;
+    packages = removals settings.removedPackages ++ addedPackages;
     files = files { board = "tl-mr6400-v5"; };
   };
 
   qemu = sourceBuild.mkImage {
     name = "qemu";
     platform = platforms.qemu;
-    packages =
-      # procd-ujail is a malta default but is not on the router (its kernel
-      # lacks namespaces); leave it out so services run the same way.
-      removals (settings.removedPackages ++ [ "procd-ujail" ])
+    packages = removals settings.removedPackages ++ addedPackages
       ++ platforms.qemu.testPackages;
     files = files {
       board = "qemu";

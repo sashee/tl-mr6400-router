@@ -68,10 +68,25 @@ let
     "CONFIG_TARGET_${target}=y"
     "CONFIG_TARGET_${target}_${variant}=y"
   ] ++ lib.optional (profile != null) "CONFIG_TARGET_${target}_${variant}_DEVICE_${profile}=y";
-  # The default packages with dropbear's options, plus an ImageBuilder
-  # that carries all built packages (CONFIG_IB_STANDALONE, the default). The
-  # images remove the packages they do not want.
-  platformOptions = map (o: "CONFIG_${o}=y") dropbearOptions ++ [ "CONFIG_IB=y" ];
+  # The sandboxes OpenWrt defines for services (procd jails, run by ujail)
+  # and the kernel features they use: mount, PID, IPC and UTS namespaces.
+  # Small-flash targets like the router have namespaces off by default. User
+  # and network namespaces stay off: no sandbox needs them, and they enlarge
+  # the kernel's attack surface.
+  sandboxOptions = [
+    "CONFIG_PACKAGE_procd-ujail=y"
+    "CONFIG_KERNEL_NAMESPACES=y"
+    "CONFIG_KERNEL_UTS_NS=y"
+    "CONFIG_KERNEL_IPC_NS=y"
+    "CONFIG_KERNEL_PID_NS=y"
+    "# CONFIG_KERNEL_USER_NS is not set"
+    "# CONFIG_KERNEL_NET_NS is not set"
+  ];
+
+  # The default packages with dropbear's options and the sandboxes, plus an
+  # ImageBuilder that carries all built packages (CONFIG_IB_STANDALONE, the
+  # default). The images remove the packages they do not want.
+  platformOptions = map (o: "CONFIG_${o}=y") dropbearOptions ++ sandboxOptions ++ [ "CONFIG_IB=y" ];
 
   fhs = pkgs.runCommand "openwrt-build-fhs" { } ''
     mkdir -p $out/bin $out/usr/bin
@@ -297,6 +312,7 @@ let
         mv ib/* $out
         mkdir $out/nix-build-info
         cp .config timings.txt $out/nix-build-info/
+        cp build_dir/target-*/linux-*_*/linux-[0-9]*/.config $out/nix-build-info/kernel.config
         runHook postInstall
       '';
       passthru = { inherit sources machine; } // passthru;

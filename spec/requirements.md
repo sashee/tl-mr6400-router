@@ -28,6 +28,10 @@
 * timezone is UTC
 * carrier DNS
 
+## Hardening
+
+* `hostapd`, `ntpd`, `dnsmasq`, `wpa_supplicant` use the OpenWrt provided sandboxes
+
 ## Firewall
 
 * nothing allowed in from the LTE except what IPv6 needs (ICMPv6, DHCPv6) and return traffic

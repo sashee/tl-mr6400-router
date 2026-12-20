@@ -45,6 +45,13 @@ Both `nix run` commands take an optional SSH target, default
   checked against the hash OpenWrt records for it.
 - **dropbear** is built with Ed25519, ML-KEM768 and sntrup761, which
   OpenWrt leaves out on small-flash devices.
+- **Service sandboxes**: `procd-ujail` and the kernel's mount, PID, IPC and
+  UTS namespaces (off by default on small-flash devices) switch on the
+  sandboxes OpenWrt defines: hostapd and wpa_supplicant run as user
+  `network` with only network capabilities; ntpd as user `ntp` with only
+  clock and port capabilities, in its own filesystem view and PID
+  namespace; dnsmasq in its own filesystem view and PID namespace. User and
+  network namespaces stay off. Cost: about 27 KiB of flash.
 - **mcp-register** (`/usr/bin/mcp-register`), from the newest commit of the
   master branch of [dotfiles](https://github.com/sashee/dotfiles) (flake
   input `dotfiles`, `nix/mcp-register.nix`). Compiled for the router with
@@ -89,10 +96,10 @@ So:
 
 | Check | What it does |
 |---|---|
-| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image. |
+| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image, the kernel's sandbox features and ujail. |
 | `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps for `tplink,tl-mr6400-v5` under `proot` + `qemu-mipsel`: board detection, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b`. |
-| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
-| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, the Wi-Fi password helper), so that the `vm` check tests what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
+| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), the service sandboxes (every service OpenWrt defines a sandbox for runs in it with the user, capabilities, no-privilege-gain flag and namespaces of its definition; hostapd, ntpd and dnsmasq among them), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
+| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, the Wi-Fi password helper), and the kernels must agree on the options the sandboxes depend on (namespaces, seccomp), so that the `vm` check tests what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
 
 To run a test outside the sandbox (e.g. while debugging):
 
@@ -111,8 +118,8 @@ These need the real router; see the checklist in
   VM uses an Ethernet stand-in with DHCP)
 - the MT7628 switch (which jack is which port), the real radio, LEDs,
   buttons
-- kernel differences between the router and QEMU (for example, the router's
-  kernel has no namespaces)
+- other kernel differences between the router and QEMU (the options the
+  sandboxes depend on are compared by `parity`)
 
 ## CI
 

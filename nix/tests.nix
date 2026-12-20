@@ -4,10 +4,11 @@
 #   firstboot the router image's first boot and a settings-keeping upgrade,
 #             emulated with proot + qemu-user on its real root filesystem
 #   vm        the QEMU (malta) image booted in QEMU: SSH, mcp-register through
-#             ssh-mcp, firewall, LAN client (DHCP, DNS, IPv6, NAT), Wi-Fi
-#             (WPA2/WPA3) and upgrade
+#             ssh-mcp, service sandboxes, firewall, LAN client (DHCP, DNS,
+#             IPv6, NAT), Wi-Fi (WPA2/WPA3) and upgrade
 #   parity    the router and the QEMU image contain the same userland
-#             binaries, so the vm check tests what gets deployed
+#             binaries and their kernels the same sandbox features, so the
+#             vm check tests what gets deployed
 { pkgs, lib, uci, settings, routerConfig, release, images, dropbearOptions, apps, mcpLaptop }:
 
 let
@@ -32,6 +33,7 @@ let
       "swconfig"
       "uqmi"
       "kmod-usb-net-qmi-wwan"
+      "procd-ujail"
     ];
     postQuantumKex = [ "mlkem768x25519-sha256" "sntrup761x25519-sha512" ];
     inherit dropbearOptions;
@@ -63,6 +65,7 @@ in
       image = images.router;
       # The configuration the router image's packages were built with.
       buildConfig = "${images.router.platform}/nix-build-info/.config";
+      kernelConfig = "${images.router.platform}/nix-build-info/kernel.config";
       unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
       readelf = "${pkgs.binutils-unwrapped}/bin/readelf";
     };
@@ -99,6 +102,8 @@ in
     config = {
       router = images.router;
       qemu = images.qemu;
+      routerKernelConfig = "${images.router.platform}/nix-build-info/kernel.config";
+      qemuKernelConfig = "${images.qemu.platform}/nix-build-info/kernel.config";
       unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
     };
   };

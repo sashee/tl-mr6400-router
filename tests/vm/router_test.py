@@ -314,6 +314,113 @@ def test_mcp_register_works_through_ssh_mcp():
         log.close()
 
 
+# --- service sandboxes --------------------------------------------------------
+
+# The programs the spec requires to run in the sandboxes OpenWrt defines for
+# them.
+SANDBOXED = ["hostapd", "ntpd", "dnsmasq"]
+
+# Linux capabilities in bit order (include/uapi/linux/capability.h).
+CAPABILITIES = [
+    "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_FSETID",
+    "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE", "CAP_NET_BROADCAST", "CAP_NET_ADMIN", "CAP_NET_RAW",
+    "CAP_IPC_LOCK", "CAP_IPC_OWNER", "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE", "CAP_SYS_PACCT", "CAP_SYS_ADMIN", "CAP_SYS_BOOT", "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE", "CAP_SYS_TIME", "CAP_SYS_TTY_CONFIG", "CAP_MKNOD", "CAP_LEASE",
+    "CAP_AUDIT_WRITE", "CAP_AUDIT_CONTROL", "CAP_SETFCAP", "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN", "CAP_SYSLOG", "CAP_WAKE_ALARM", "CAP_BLOCK_SUSPEND", "CAP_AUDIT_READ",
+    "CAP_PERFMON", "CAP_BPF", "CAP_CHECKPOINT_RESTORE",
+]
+
+# /proc/PID/status fields and the capability sets of a procd capabilities
+# file they show.
+CAPABILITY_SETS = {"CapEff": "effective", "CapPrm": "permitted", "CapBnd": "bounding",
+                   "CapAmb": "ambient", "CapInh": "inheritable"}
+
+# What makes ujail give a program its own mount namespace (and with it PID
+# and IPC namespaces): something to put into its filesystem view.
+FILESYSTEM_VIEW = ["procfs", "sysfs", "ubus", "log", "ronly"]
+
+
+def capability_mask(names):
+    return sum(1 << CAPABILITIES.index(name) for name in names)
+
+
+def process_status(pid):
+    """/proc/PID/status of the router's process PID as {field: value}."""
+    lines = ssh(f"cat /proc/{pid}/status").splitlines()
+    return {key: value.strip() for key, value in (line.split(":", 1) for line in lines)}
+
+
+def namespaces(pid):
+    names = ["mnt", "pid", "ipc", "uts"]
+    links = ssh("; ".join(f"readlink /proc/{pid}/ns/{name}" for name in names)).split()
+    return dict(zip(names, links))
+
+
+def children(pid):
+    found = ssh(f"grep -l '^PPid:[[:space:]]*{pid}$' /proc/[0-9]*/status 2>/dev/null || true")
+    return [path.split("/")[2] for path in found.split()]
+
+
+def sandboxed_instances():
+    """{"service/instance": definition} of the running service instances
+    procd runs in a sandbox. Only listed with a sandbox when ujail exists."""
+    services = json.loads(ssh("ubus call service list '{\"verbose\": true}'"))
+    return {f"{service}/{name}": instance
+            for service, definition in services.items()
+            for name, instance in definition.get("instances", {}).items()
+            if instance.get("running") and "jail" in instance}
+
+
+def account_ids(path):
+    """{name: id} from the router's /etc/passwd or /etc/group."""
+    return {fields[0]: fields[2]
+            for fields in (line.split(":") for line in ssh(f"cat {path}").splitlines())
+            if len(fields) > 2}
+
+
+def check_sandbox(what, instance, accounts, init_namespaces):
+    """The program runs as instance's sandbox definition says; its name."""
+    assert_equal(ssh(f"readlink /proc/{instance['pid']}/exe").strip(), "/sbin/ujail",
+                 f"{what}: program procd starts")
+    programs = children(instance["pid"])
+    assert len(programs) == 1, f"{what}: ujail runs {programs}, expected one program"
+    status = process_status(programs[0])
+    for field, account in [("Uid", "user"), ("Gid", "group")]:
+        if account in instance:
+            assert_equal(status[field].split(), [accounts[account][instance[account]]] * 4,
+                         f"{what}: {field} (real, effective, saved, filesystem)")
+    if "capabilities" in instance:
+        allowed = json.loads(ssh(f"cat {instance['capabilities']}"))
+        for field, capability_set in CAPABILITY_SETS.items():
+            assert_equal(int(status[field], 16), capability_mask(allowed[capability_set]),
+                         f"{what}: {field}")
+    if instance.get("no_new_privs"):
+        assert_equal(status["NoNewPrivs"], "1", f"{what}: NoNewPrivs")
+    own_view = bool(instance.get("mount")) or any(instance["jail"].get(k) for k in FILESYSTEM_VIEW)
+    program_namespaces = namespaces(programs[0])
+    for name in ["mnt", "pid", "ipc"]:
+        assert_equal(program_namespaces[name] != init_namespaces[name], own_view,
+                     f"{what}: own {name} namespace")
+    return status["Name"]
+
+
+def test_services_run_in_their_sandboxes():
+    """Every service OpenWrt defines a sandbox for runs in it: under ujail,
+    as the user, with exactly the capabilities, without privilege gain and in
+    the namespaces its definition asks for."""
+    accounts = {"user": account_ids("/etc/passwd"), "group": account_ids("/etc/group")}
+    init_namespaces = namespaces(1)
+    instances = sandboxed_instances()
+    programs = {check_sandbox(what, instance, accounts, init_namespaces): what
+                for what, instance in instances.items()}
+    print(f"sandboxed: {programs}")
+    missing = [program for program in SANDBOXED if program not in programs]
+    assert not missing, f"not running in a sandbox: {missing} (sandboxed: {programs})"
+
+
 # --- DNS and firewall ---------------------------------------------------------
 
 # A name the router's dnsmasq answers itself (from /etc/hosts). Upstream
@@ -631,6 +738,7 @@ ALL_TESTS = [
     test_mcp_register_is_on_the_path,
     test_mcp_register_keeps_its_error_messages,
     test_mcp_register_works_through_ssh_mcp,
+    test_services_run_in_their_sandboxes,
     test_dns_answers_on_lan,
     test_dns_uses_carrier_dns_servers,
     test_firewall_blocks_dns_from_lte_side,

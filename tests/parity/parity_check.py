@@ -1,5 +1,5 @@
 """The router image and the QEMU image of the VM tests contain the same
-packages, built the same way.
+packages, built the same way, and their kernels the same sandbox features.
 
 Both are built from the same OpenWrt commit with the same toolchain and
 package options (nix/source-build.nix), so every package both images contain
@@ -102,6 +102,25 @@ def test_added_programs_are_identical():
     assert not differing, f"added programs missing or different: {differing}"
 
 
+# Kernel options that decide how the services' sandboxes work.
+SANDBOX_KERNEL_OPTIONS = ["NAMESPACES", "UTS_NS", "IPC_NS", "PID_NS", "USER_NS", "NET_NS",
+                          "SECCOMP", "SECCOMP_FILTER"]
+
+
+def kernel_options(path, names):
+    """{name: value} of the named options; "n" for one that is not set."""
+    values = dict(line.split("=", 1) for line in pathlib.Path(path).read_text().splitlines()
+                  if line.startswith("CONFIG_"))
+    return {name: values.get(f"CONFIG_{name}", "n") for name in names}
+
+
+def test_kernels_have_the_same_sandbox_features():
+    router = kernel_options(CONFIG["routerKernelConfig"], SANDBOX_KERNEL_OPTIONS)
+    qemu = kernel_options(CONFIG["qemuKernelConfig"], SANDBOX_KERNEL_OPTIONS)
+    differing = {name: (router[name], qemu[name]) for name in router if router[name] != qemu[name]}
+    assert not differing, f"kernel options differ (router, QEMU): {differing}"
+
+
 def test_shared_packages_have_the_same_versions():
     router = parse_manifest(only(CONFIG["router"], "*.manifest").read_text())
     qemu = parse_manifest(only(CONFIG["qemu"], "*.manifest").read_text())
@@ -127,6 +146,7 @@ if __name__ == "__main__":
     run_tests([
         test_exercised_programs_are_in_both_images,
         test_added_programs_are_identical,
+        test_kernels_have_the_same_sandbox_features,
         test_shared_packages_have_the_same_versions,
         test_shared_packages_have_identical_files,
     ])
