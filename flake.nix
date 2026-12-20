@@ -25,6 +25,12 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
+      # This repository's commit, which the image records in /etc/build-info.
+      # A build with uncommitted changes records the last commit followed by
+      # "-dirty". A source without git history has no commit to record.
+      revision = self.rev or self.dirtyRev
+        or (throw "no commit to record in /etc/build-info: build from a git checkout of this repository");
+
       release = import ./nix/release.nix;
       settings = import ./nix/settings.nix;
       uci = import ./nix/uci.nix { inherit lib; };
@@ -35,7 +41,7 @@
         inherit (sourceBuild) toolchain;
       };
       images = import ./nix/images.nix {
-        inherit pkgs settings routerConfig sourceBuild;
+        inherit pkgs settings routerConfig sourceBuild revision;
         mcpRegister = mcpRegister.binary;
       };
       apps = import ./nix/apps.nix {
@@ -43,7 +49,7 @@
         image = images.router;
       };
       tests = import ./nix/tests.nix {
-        inherit pkgs lib uci settings routerConfig release images apps;
+        inherit pkgs lib uci settings routerConfig release images apps revision;
         inherit (sourceBuild) dropbearOptions;
         mcpLaptop = mcpRegister.laptop;
       };

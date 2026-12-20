@@ -32,7 +32,7 @@ Both `nix run` commands take an optional SSH target, default
   |---|---|---|---|
   | `openwrt-toolchain` | host tools, cross toolchain | OpenWrt commit or nixpkgs change | ~30 min |
   | `openwrt-platform-router`, `openwrt-platform-qemu` | per machine: kernel, packages, an ImageBuilder with all of them | package selection or build options change | ~12 min each |
-  | `image`, `qemu-image` | a platform's ImageBuilder run with the package selection and the configuration | the settings or mcp-register change | ~20 s each |
+  | `image`, `qemu-image` | a platform's ImageBuilder run with the package selection and the configuration | the settings, mcp-register or this repository's commit change | ~20 s each |
 | `mcp-register` | mcp-register for the router | the dotfiles commit changes (also needs the toolchain) | ~1 min |
 
   The QEMU machine of the VM tests (`malta`) has the router's CPU, so it
@@ -71,6 +71,12 @@ Both `nix run` commands take an optional SSH target, default
 - **Configuration**: `nix/settings.nix` holds the values from the spec;
   `nix/router-config.nix` turns them into a uci-defaults script that runs on
   the first boot after every flash or upgrade.
+- **Build commit**: `/etc/build-info` holds the full hash of this
+  repository's commit the image was built from (`ssh root@192.168.1.1 cat
+  /etc/build-info`). A build with uncommitted changes records the last
+  commit followed by `-dirty`; a source without git history fails to build.
+  Every commit therefore changes the image, including commits that touch
+  only documentation. (`/etc/openwrt_release` holds OpenWrt's commit.)
 
 ## How the configuration is applied
 
@@ -100,9 +106,9 @@ So:
 
 | Check | What it does |
 |---|---|
-| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image, the kernel's sandbox features and ujail. |
-| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps for `tplink,tl-mr6400-v5` under `proot` + `qemu-mipsel`: board detection, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b`. |
-| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), the service sandboxes (every service OpenWrt defines a sandbox for runs in it with the user, capabilities, no-privilege-gain flag and namespaces of its definition; hostapd, ntpd and dnsmasq among them), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
+| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image, the kernel's sandbox features and ujail, and `/etc/build-info` holding the commit. |
+| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps for `tplink,tl-mr6400-v5` under `proot` + `qemu-mipsel`: board detection, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b` (and shows the new image's `/etc/build-info`, not the old system's). |
+| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests `/etc/build-info`, SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), the service sandboxes (every service OpenWrt defines a sandbox for runs in it with the user, capabilities, no-privilege-gain flag and namespaces of its definition; hostapd, ntpd and dnsmasq among them), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
 | `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, the Wi-Fi password helper), and the kernels must agree on the options the sandboxes depend on (namespaces, seccomp), so that the `vm` check tests what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
 
 To run a test outside the sandbox (e.g. while debugging):

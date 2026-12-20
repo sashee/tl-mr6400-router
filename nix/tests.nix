@@ -9,7 +9,7 @@
 #   parity    the router and the QEMU image contain the same userland
 #             binaries and their kernels the same sandbox features, so the
 #             vm check tests what gets deployed
-{ pkgs, lib, uci, settings, routerConfig, release, images, dropbearOptions, apps, mcpLaptop }:
+{ pkgs, lib, uci, settings, routerConfig, release, images, dropbearOptions, apps, mcpLaptop, revision }:
 
 let
   # Everything the tests compare against, derived from the same Nix values
@@ -38,6 +38,8 @@ let
     postQuantumKex = [ "mlkem768x25519-sha256" "sntrup761x25519-sha512" ];
     inherit dropbearOptions;
     inherit (release.router) maxImageBytes;
+    # What /etc/build-info holds.
+    inherit revision;
   };
 
   configFile = name: config:

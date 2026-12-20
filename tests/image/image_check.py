@@ -136,6 +136,15 @@ def test_wifi_password_helper_is_executable():
     assert os.access(ROOT / "usr/sbin/wifi-password", os.X_OK)
 
 
+def test_build_info_records_the_commit():
+    """/etc/build-info holds this repository's commit: the full hash, with
+    "-dirty" for a build with uncommitted changes, and nothing else."""
+    build_info = (ROOT / "etc/build-info").read_text()
+    assert re.fullmatch(r"[0-9a-f]{40}(-dirty)?\n", build_info), \
+        f"/etc/build-info is not a commit hash: {build_info!r}"
+    assert_equal(build_info, EXPECT["revision"] + "\n", "/etc/build-info")
+
+
 def test_mcp_register_is_a_position_independent_executable():
     """mcp-register is a PIE for the router's CPU whose dynamic loader and
     libraries are in the image."""
@@ -170,5 +179,6 @@ if __name__ == "__main__":
         test_kernel_supports_the_service_sandboxes,
         test_configuration_script_is_installed,
         test_wifi_password_helper_is_executable,
+        test_build_info_records_the_commit,
         test_mcp_register_is_a_position_independent_executable,
     ])

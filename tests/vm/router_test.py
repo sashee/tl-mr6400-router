@@ -207,6 +207,10 @@ def test_hostname_and_timezone():
     assert_equal(ssh("date +%Z").strip(), EXPECT["timezone"], "timezone")
 
 
+def test_build_info_records_the_commit():
+    assert_equal(ssh("cat /etc/build-info"), EXPECT["revision"] + "\n", "/etc/build-info")
+
+
 # --- SSH --------------------------------------------------------------------
 
 def test_ssh_uses_post_quantum_key_exchange_and_ed25519():
@@ -729,6 +733,7 @@ def test_upgrade_keeps_wifi_password_and_restores_settings():
 ALL_TESTS = [
     test_boots_and_applies_configuration,
     test_hostname_and_timezone,
+    test_build_info_records_the_commit,
     test_ssh_uses_post_quantum_key_exchange_and_ed25519,
     test_ssh_sntrup761_key_exchange_works,
     test_ssh_password_login_is_disabled,

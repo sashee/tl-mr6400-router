@@ -4,7 +4,7 @@
 # configuration script, package removals and mcp-register binary. The QEMU
 # image differs where the hardware differs (board network layout) and adds a
 # test SSH key and the test tooling.
-{ pkgs, settings, routerConfig, sourceBuild, mcpRegister }:
+{ pkgs, settings, routerConfig, sourceBuild, mcpRegister, revision }:
 
 let
   removals = map (p: "-${p}");
@@ -24,11 +24,18 @@ let
     ssh-keygen -q -t ed25519 -N "" -C openwrt-vm-test -f $out/id_ed25519
   '';
 
-  # The files overlay: the configuration, plus mcp-register on the PATH.
+  # The commit of this repository the image is built from (flake.nix). Not a
+  # configuration file of any package, so an upgrade replaces it rather than
+  # keeping the old one.
+  buildInfo = pkgs.writeText "build-info" "${revision}\n";
+
+  # The files overlay: the configuration, mcp-register on the PATH and the
+  # build's commit.
   files = args: pkgs.runCommand "openwrt-files-${args.board}" { } ''
     cp -r ${routerConfig.files args} $out
     chmod -R u+w $out
     install -Dm0755 ${mcpRegister}/bin/mcp-register $out/usr/bin/mcp-register
+    install -Dm0644 ${buildInfo} $out/etc/build-info
   '';
 in
 {

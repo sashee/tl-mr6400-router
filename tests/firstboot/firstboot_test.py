@@ -259,6 +259,7 @@ uci set wireless.stale.device=radio0
 uci set wireless.stale.mode=ap
 uci commit
 echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDriftDriftDriftDriftDriftDriftDriftDriftDrift stale' >> /etc/dropbear/authorized_keys
+echo 0000000000000000000000000000000000000000 > /etc/build-info
 """
 
 
@@ -311,6 +312,13 @@ def test_upgrade_restores_ssh():
     check_dropbear(UPGRADED["root"])
 
 
+def test_upgrade_records_the_new_image_commit():
+    """/etc/build-info is the new image's, not carried over from the old
+    system (where DRIFT changed it)."""
+    assert_equal((UPGRADED["root"] / "etc/build-info").read_text(), EXPECT["revision"] + "\n",
+                 "/etc/build-info after the upgrade")
+
+
 if __name__ == "__main__":
     run_tests([
         test_first_boot_succeeds,
@@ -329,4 +337,5 @@ if __name__ == "__main__":
         test_upgrade_restores_network_and_lte,
         test_upgrade_restores_firewall,
         test_upgrade_restores_ssh,
+        test_upgrade_records_the_new_image_commit,
     ])
