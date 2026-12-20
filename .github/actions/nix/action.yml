@@ -1,0 +1,57 @@
+name: Nix
+description: >
+  Disk and Nix setup shared by every job that evaluates or builds this flake.
+  One place, so no two jobs can drift apart in how they run the same checks.
+
+runs:
+  using: composite
+  steps:
+    - name: Reclaim disk space
+      shell: bash
+      run: |
+        # Every check builds OpenWrt from source (no cache between jobs); its
+        # build tree needs more than the runner's guaranteed free space. Drop
+        # preinstalled toolchains this repo never uses. `|| true`: a path
+        # missing from the image is not fatal.
+        sudo rm -rf \
+          /usr/local/lib/android \
+          /usr/share/dotnet \
+          /opt/ghc \
+          /usr/local/.ghcup \
+          /usr/share/swift \
+          /opt/hostedtoolcache \
+          || true
+        df -h /
+
+    - name: Allow user namespaces
+      shell: bash
+      # The OpenWrt build runs in bubblewrap inside the Nix sandbox
+      # (nix/source-build.nix), which needs an unprivileged user namespace.
+      # Ubuntu's AppArmor restricts those ("bwrap: setting up uid map:
+      # Permission denied").
+      run: |
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+
+    - name: Install Nix
+      # No KVM: the VM tests boot a MIPS machine, which QEMU emulates anyway.
+      uses: cachix/install-nix-action@a49548c11d9846ad46ecc0115273879b045f001c # v31.10.7
+      with:
+        extra_nix_config: |
+          experimental-features = nix-command flakes
+
+    - name: Add swap
+      shell: bash
+      # A safety net, not a speed fix: a leg that ever spikes past the
+      # runner's 16 GB should slow down rather than be OOM-killed into what
+      # reads as a flaky test. Same on every leg, so no leg's memory silently
+      # differs from another's.
+      run: |
+        swapon --show || true
+        sudo fallocate -l 8G /mnt/ci-swapfile
+        sudo chmod 600 /mnt/ci-swapfile
+        sudo mkswap /mnt/ci-swapfile
+        sudo swapon /mnt/ci-swapfile
+        swapon --show
+        free -h

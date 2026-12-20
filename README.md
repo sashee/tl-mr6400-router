@@ -100,10 +100,31 @@ These need the real router; see the checklist in
 - kernel differences between the router and QEMU (for example, the router's
   kernel has no namespaces)
 
+## CI
+
+GitHub Actions (`.github/`):
+
+- `ci.yml`: on every push and pull request, runs `checks.yml`. Pull requests
+  by the repository owner that pass are merged (rebased) automatically,
+  unless they are drafts, were pushed to after CI started, or their base
+  branch moved.
+- `checks.yml` (reusable): lists the flake's checks and runs each on its own
+  runner. Nothing is cached between runs or runners, so every one of them
+  builds OpenWrt from source.
+- `update-flake.yml`: nightly, moves nixpkgs to the newest stable NixOS
+  release (or the newest commit of the current one), runs the same checks on
+  that, and pushes it to the default branch if they all pass.
+
+Building needs unprivileged user namespaces inside the Nix sandbox (the
+OpenWrt build runs in bubblewrap). Ubuntu restricts them with AppArmor; CI
+lifts the restriction (`.github/actions/nix`), and on an Ubuntu machine
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` does the same.
+
 ## Layout
 
 ```
 flake.nix
+.github/                       CI: workflows, shared Nix setup, nixpkgs release bump
 nix/release.nix                pinned OpenWrt release: versions, URLs, hashes
 nix/settings.nix               router settings from the spec
 nix/router-config.nix          settings -> uci-defaults script and files overlay

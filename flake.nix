@@ -2,7 +2,7 @@
   description = "OpenWrt for the TP-Link TL-MR6400 v5, built with Nix";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
   };
 
   outputs = { self, nixpkgs }:
