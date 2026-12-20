@@ -8,6 +8,8 @@
         * no PPP
     * uclient-fetch, ca-bundle, libustream-mbedtls
         * no outgoing HTTPS connections
+    * wpa_supplicant
+        * router never connects to wifi
 * ssh login works with:
     * `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMLL9PCVcxgn98HQPQWNR618rPF0uxnGDQaUNeDCxumI sashee@sashee-laptop`
     * password authentication is disabled
@@ -24,13 +26,14 @@
 ## System
 
 * hostname: `TP-Link-674C`
-* OpenWRT 25.12
+* OpenWRT: latest version of the `openwrt-YY.MM` branch where the `vYY.MM.0` tag exists
 * timezone is UTC
 * carrier DNS
+* `/etc/build-info` contains this repo's commit hash that was used to build the image
 
 ## Hardening
 
-* `hostapd`, `ntpd`, `dnsmasq`, `wpa_supplicant` use the OpenWrt provided sandboxes
+* `hostapd`, `ntpd`, `dnsmasq` use the OpenWrt provided sandboxes
 
 ## Firewall
 
