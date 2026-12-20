@@ -10,11 +10,15 @@ name: Checks
 on:
   workflow_call:
     inputs:
-      flake-artifact:
+      candidate-artifact:
         description: >
-          Name of an artifact holding flake.nix and flake.lock to test in place of
-          the checked-out ones (the flake update's candidate). Empty: test the
-          checkout as is.
+          Name of an artifact holding candidate.bundle, the flake update's commit
+          (see .github/actions/candidate), to test in place of the checkout.
+          Empty: test the checkout as is.
+        type: string
+        default: ""
+      candidate-commit:
+        description: The commit candidate.bundle holds.
         type: string
         default: ""
 
@@ -35,12 +39,12 @@ jobs:
           # This job evaluates incoming flake code; don't leave a token in .git.
           persist-credentials: false
 
-      - name: Use candidate flake
-        if: inputs.flake-artifact != ''
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - name: Use candidate commit
+        if: inputs.candidate-artifact != ''
+        uses: ./.github/actions/candidate
         with:
-          name: ${{ inputs.flake-artifact }}
-          path: .
+          artifact: ${{ inputs.candidate-artifact }}
+          commit: ${{ inputs.candidate-commit }}
 
       # Evaluating the checks already builds something: the lists of source
       # tarballs, recorded by running OpenWrt's `make download` (see
@@ -77,12 +81,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Use candidate flake
-        if: inputs.flake-artifact != ''
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - name: Use candidate commit
+        if: inputs.candidate-artifact != ''
+        uses: ./.github/actions/candidate
         with:
-          name: ${{ inputs.flake-artifact }}
-          path: .
+          artifact: ${{ inputs.candidate-artifact }}
+          commit: ${{ inputs.candidate-commit }}
 
       - uses: ./.github/actions/nix
 

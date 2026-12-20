@@ -135,8 +135,10 @@ GitHub Actions (`.github/`):
 - `update-flake.yml`: nightly, moves nixpkgs to the newest stable NixOS
   release (or the newest commit of the current one), OpenWrt to the newest
   commit of its release branch and dotfiles to the newest commit of master,
-  runs the same checks on that, and pushes it
-  to the default branch if they all pass.
+  commits that, runs the same checks on the commit, and pushes exactly that
+  commit to the default branch if they all pass. The commit reaches the
+  other jobs as a git bundle (`.github/actions/candidate`), so its id stays
+  the same from the checks to the default branch.
 
 Building needs unprivileged user namespaces inside the Nix sandbox (the
 OpenWrt build runs in bubblewrap). Ubuntu restricts them with AppArmor; CI
