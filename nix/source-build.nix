@@ -13,13 +13,17 @@
 #   image      a platform's ImageBuilder with a package selection and a files
 #              overlay (mkImage).
 #
-# Each layer that compiles has its own fixed-output derivation with the source
-# tarballs it needs (`make download`), the only steps with network access.
+# The OpenWrt source is the flake input `openwrt`. Which source tarballs a
+# layer needs, and their hashes, come from that source too: `make download`
+# runs with a stand-in for the downloader that records the requests
+# (downloadList, read while evaluating), and each tarball is fetched by
+# itself with the hash OpenWrt records for it. Updating the input is all an
+# OpenWrt update takes.
 #
 # OpenWrt's build expects a conventional Linux system (/usr/bin/env,
 # /bin/bash) and so do many of the sources it unpacks. It runs in bubblewrap
-# with a minimal such tree mounted over /usr and /bin of the Nix sandbox.
-{ pkgs, lib, release }:
+# with a minimal such tree mounted over /usr and /bin.
+{ pkgs, lib, release, openwrt }:
 
 let
   # OpenWrt 25.12 predates GCC 16, nixpkgs' default host compiler.
@@ -33,12 +37,29 @@ let
     "DROPBEAR_SNTRUP761"
   ];
 
-  src = pkgs.fetchFromGitHub {
-    owner = "openwrt";
-    repo = "openwrt";
-    rev = release.openwrtCommit;
-    inherit (release.source) hash;
-  };
+  src = "${openwrt}";
+
+  # The version this source calls itself (VERSION_NUMBER's default in
+  # include/version.mk, e.g. 25.12-SNAPSHOT on the release branch), and the
+  # commit.
+  version = lib.pipe "${openwrt}/include/version.mk" [
+    builtins.readFile
+    (lib.splitString "\n")
+    (lib.findFirst (lib.hasPrefix "VERSION_NUMBER:=$(if ")
+      (throw "no VERSION_NUMBER in include/version.mk"))
+    (lib.removeSuffix ")")
+    (lib.splitString ",")
+    lib.last
+    (number: "${number}-${openwrt.shortRev}")
+  ];
+
+  # OpenWrt's own mirrors carry every source tarball its builds need,
+  # including the ones made from git checkouts.
+  mirrors = [
+    "https://sources.cdn.openwrt.org"
+    "https://sources.openwrt.org"
+    "https://mirror2.openwrt.org/sources"
+  ];
 
   # .config seeds, completed by `make defconfig`.
   # A machine from nix/release.nix: target, subtarget and, if it has
@@ -72,7 +93,10 @@ let
   '';
 
   # `fhs CMD` runs CMD in the conventional tree, without the Nix toolchain
-  # variables, which would leak into the cross builds.
+  # variables, which would leak into the cross builds. The tree is a new root
+  # with the sandbox's top-level directories plus /bin and /usr: mounting
+  # over the sandbox root instead needs a /usr there to mount on, which the
+  # build user cannot create where the sandbox has none.
   shell = ''
     umask 022
     # OpenWrt assembles the root filesystem under its fakeroot, which also
@@ -81,14 +105,30 @@ let
     # package; this makes fakeroot skip the real chown.
     export FAKEROOTDONTTRYCHOWN=1
     fhs() {
+      local binds=() entry
+      for entry in /*; do
+        case "$entry" in
+          /bin | /usr) ;;
+          *) if [ -L "$entry" ]; then
+               binds+=(--symlink "$(readlink "$entry")" "$entry")
+             else
+               binds+=(--dev-bind "$entry" "$entry")
+             fi ;;
+        esac
+      done
       env -u CC -u CXX -u CPP -u AR -u AS -u LD -u NM -u OBJCOPY -u OBJDUMP \
           -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP \
-        bwrap --dev-bind / / --ro-bind ${fhs}/usr /usr --ro-bind ${fhs}/bin /bin -- "$@"
+        bwrap "''${binds[@]}" --ro-bind ${fhs}/usr /usr --ro-bind ${fhs}/bin /bin -- "$@"
     }
   '';
 
   configure = config: ''
     ${shell}
+    # The revision and date OpenWrt stamps into the build (scripts/getver.sh,
+    # scripts/get_source_date_epoch.sh); without git metadata it would use
+    # "unknown" and the time of the build.
+    echo ${openwrt.shortRev} > version
+    echo ${toString openwrt.lastModified} > version.date
     cp ${pkgs.writeText "openwrt-config-seed" (lib.concatLines config)} .config
     chmod u+w .config
     mkdir -p tests
@@ -113,8 +153,7 @@ let
   '';
 
   common = {
-    inherit src;
-    version = release.version;
+    inherit src version;
     nativeBuildInputs = with pkgs; [
       bubblewrap perl python3 git wget curl rsync unzip zstd which file getopt bc
     ];
@@ -126,33 +165,58 @@ let
     dontFixup = true;
   };
 
-  # The source tarballs `make <targets>` fetches, for the given configuration.
-  downloads = { name, config, targets, hash }: stdenv.mkDerivation (common // {
-    pname = "openwrt-${name}-sources";
-    nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.cacert ];
-    SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-    GIT_SSL_CAINFO = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-    impureEnvVars = lib.fetchers.proxyImpureEnvVars;
-    outputHashMode = "recursive";
-    outputHashAlgo = "sha256";
-    outputHash = hash;
+  # What `make <targets>` downloads for `config`, as JSON:
+  # [{ file, hash, urlFile, urls }]. `make download` runs with a stand-in for
+  # OpenWrt's downloader that only records the requests, so no network is
+  # needed.
+  downloadList = { name, config, targets }: stdenv.mkDerivation (common // {
+    pname = "openwrt-${name}-download-list";
+    nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.jq ];
 
     buildPhase = ''
       runHook preBuild
       ${configure config}
-      # What `make download` builds first.
-      fhs make tools/flock/compile tools/zstd/compile
-      fhs make -j8 ${targets}
+      # What `make download` builds first and recording needs (its zstd is
+      # only for packing git checkouts).
+      fhs make tools/flock/compile
+      cp ${./source-build-record-download.py} scripts/download.pl
+      export OPENWRT_DOWNLOAD_LIST=$PWD/downloads.jsonl
+      touch "$OPENWRT_DOWNLOAD_LIST"
+      # The empty files the stand-in leaves fail the hash checks after some
+      # downloads; -k goes on with the others.
+      fhs make -k -j8 ${targets} || true
       runHook postBuild
     '';
     installPhase = ''
       runHook preInstall
-      # Leftovers of interrupted downloads would make the output hash vary.
-      find dl -name '*.dl' -delete
-      mv dl $out
+      jq --slurp '
+        group_by(.file)
+        | map(if (map(.hash) | unique | length) > 1
+              then error("conflicting hashes for \(.[0].file)") else .[0] end)
+      ' "$OPENWRT_DOWNLOAD_LIST" > $out
+      [ "$(jq length $out)" -gt 0 ] || { echo "no downloads recorded" >&2; exit 1; }
       runHook postInstall
     '';
   });
+
+  # One source tarball, from OpenWrt's mirrors or else upstream, checked
+  # against the hash OpenWrt records for it.
+  fetchSource = { file, hash, urlFile, urls }:
+    assert lib.assertMsg (builtins.match "[0-9a-f]{64}" hash != null)
+      "OpenWrt records no SHA-256 for ${file} (${hash})";
+    pkgs.fetchurl {
+      name = lib.strings.sanitizeDerivationName file;
+      urls = map (mirror: "${mirror}/${file}") mirrors
+        ++ map (url: "${url}/${urlFile}") (lib.filter (lib.hasPrefix "http") urls);
+      sha256 = hash;
+    };
+
+  # The source tarballs `make <targets>` needs for `config`, as a directory
+  # for dl/. Reads downloadList while evaluating (import from derivation).
+  downloads = args@{ name, ... }:
+    pkgs.linkFarm "openwrt-${name}-sources" (map
+      (download: { name = download.file; path = fetchSource download; })
+      (lib.importJSON (downloadList args)));
 
   # Built from the router's configuration; nothing it builds depends on the
   # device.
@@ -161,7 +225,6 @@ let
   toolchainSources = downloads {
     name = "toolchain";
     config = toolchainConfig;
-    hash = release.source.downloadsHashes.toolchain;
     # erofs-utils needs the lz4 host tool, which tools/download skips because
     # the configuration does not enable it.
     targets = "tools/download toolchain/download tools/lz4/download";
@@ -173,7 +236,7 @@ let
     buildPhase = ''
       runHook preBuild
       ${configure toolchainConfig}
-      cp -r ${toolchainSources} dl
+      cp -rL ${toolchainSources} dl
       chmod -R u+w dl
       ${stage}
       stage tools host-tools
@@ -191,12 +254,11 @@ let
 
   # Kernel, packages and an ImageBuilder with all of them for `machine`, on
   # top of the toolchain layer. `makeFlags` are added to every make run.
-  mkPlatform = { name, machine, config, downloadsHash, makeFlags ? "", passthru ? { } }:
+  mkPlatform = { name, machine, config, makeFlags ? "", passthru ? { } }:
     let
       inherit (machine) target variant;
       sources = downloads {
         inherit name config;
-        hash = downloadsHash;
         # package/download skips packages that are only build dependencies.
         targets = ''target/download package/download \
           $(python3 ${./source-build-host-deps.py} . | sed 's|.*|package/&/download|')'';
@@ -214,7 +276,7 @@ let
         cp -r --preserve=timestamps ${toolchain}/staging_dir .
         chmod -R u+w staging_dir
         ${configure config}
-        cp -r ${sources} dl
+        cp -rL ${sources} dl
         chmod -R u+w dl
         # The ImageBuilder tarball is unpacked right away (installPhase);
         # skip the slowest zstd level.
@@ -251,7 +313,6 @@ let
       name = "router";
       machine = release.router;
       config = targetConfig release.router ++ platformOptions;
-      downloadsHash = release.source.downloadsHashes.router;
     };
 
     # Built like the router, so that the VM tests run the router's userland
@@ -269,12 +330,12 @@ let
           "# CONFIG_USE_FS_ACL_ATTR is not set"
           "# CONFIG_DROPBEAR_SFTPSERVER is not set"
           "# CONFIG_DROPBEAR_SK_KEYS is not set"
+          "# CONFIG_DROPBEAR_ECDSA is not set"
         ];
       # mac80211-hwsim, the simulated radios, selects 802.11ax and 802.11be
       # support, which changes how wpad is compiled (the only package that
       # reads these options); compile it as for the router.
       makeFlags = "CONFIG_DRIVER_11AX_SUPPORT= CONFIG_DRIVER_11BE_SUPPORT=";
-      downloadsHash = release.source.downloadsHashes.qemu;
       passthru.testPackages = qemuTestPackages;
     };
   };

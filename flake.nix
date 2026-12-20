@@ -3,9 +3,15 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    # The newest commit of OpenWrt's 25.12 release branch, which carries the
+    # fixes released since 25.12.6. Moved by `nix flake update`.
+    openwrt = {
+      url = "github:openwrt/openwrt/openwrt-25.12";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, openwrt }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -15,7 +21,7 @@
       settings = import ./nix/settings.nix;
       uci = import ./nix/uci.nix { inherit lib; };
       routerConfig = import ./nix/router-config.nix { inherit pkgs lib uci settings; };
-      sourceBuild = import ./nix/source-build.nix { inherit pkgs lib release; };
+      sourceBuild = import ./nix/source-build.nix { inherit pkgs lib release openwrt; };
       images = import ./nix/images.nix {
         inherit pkgs settings routerConfig sourceBuild;
       };

@@ -2,8 +2,9 @@ name: Update flake
 
 # Nightly: move nixpkgs to the latest stable NixOS release when a new one is out
 # (see .github/scripts/nixpkgs-release.sh), otherwise to the latest commit of the
-# release it already tracks; run every check against that; commit it to the
-# default branch if they all pass. A release switch that fails its checks stalls
+# release it already tracks, and OpenWrt to the latest commit of its release
+# branch; run every check against that; commit it to the default branch if they
+# all pass. A release switch that fails its checks stalls
 # the updates until someone fixes it -- the red run is the notice.
 on:
   schedule:

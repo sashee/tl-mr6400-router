@@ -1,7 +1,9 @@
 # OpenWrt for the TP-Link TL-MR6400 v5
 
-A Nix flake that builds an OpenWrt 25.12.6 image for the TL-MR6400 v5 (v5.3
-included) with the whole configuration baked in. Requirements are in
+A Nix flake that builds an OpenWrt 25.12 image for the TL-MR6400 v5 (v5.3
+included) with the whole configuration baked in: the newest commit of
+OpenWrt's `openwrt-25.12` release branch, which carries the fixes released
+since 25.12.6. Requirements are in
 [spec/requirements.md](spec/requirements.md).
 
 - First installation: [docs/install.md](docs/install.md)
@@ -21,9 +23,9 @@ Both `nix run` commands take an optional SSH target, default
 
 ## What the image contains
 
-- **Built from source**: OpenWrt at the commit pinned in `nix/release.nix`
-  (`nix/source-build.nix`), in layers, so that a change rebuilds only what
-  depends on it:
+- **Built from source**: OpenWrt at the commit `flake.lock` pins for the
+  flake input `openwrt` (`nix/source-build.nix`), in layers, so that a change
+  rebuilds only what depends on it:
 
   | Layer | Contents | Also rebuilt when | Build time |
   |---|---|---|---|
@@ -34,11 +36,12 @@ Both `nix run` commands take an optional SSH target, default
   The QEMU machine of the VM tests (`malta`) has the router's CPU, so it
   shares the toolchain, and is built with the router's package options, so
   that the VM tests run the router's binaries (the `parity` check). Times are
-  from a 12-core machine. The source tarballs are downloaded once per layer,
-  pinned by hash in `nix/release.nix`.
-- **Package versions** are those of the pinned commit. OpenWrt's package
-  feeds keep receiving fixes from the release branch (`openwrt-25.12`); to
-  get them, pin a newer commit of that branch.
+  from a 12-core machine.
+- **Source tarballs**: which ones a layer needs, and their hashes, come from
+  the OpenWrt source itself. Its `make download` runs with a stand-in for the
+  downloader that records the requests (while Nix evaluates the flake); each
+  tarball is then fetched from OpenWrt's mirrors, or else upstream, and
+  checked against the hash OpenWrt records for it.
 - **dropbear** is built with Ed25519, ML-KEM768 and sntrup761, which
   OpenWrt leaves out on small-flash devices.
 - **Removed packages**: package manager, PPP, HTTPS client libraries
@@ -112,8 +115,9 @@ GitHub Actions (`.github/`):
   runner. Nothing is cached between runs or runners, so every one of them
   builds OpenWrt from source.
 - `update-flake.yml`: nightly, moves nixpkgs to the newest stable NixOS
-  release (or the newest commit of the current one), runs the same checks on
-  that, and pushes it to the default branch if they all pass.
+  release (or the newest commit of the current one) and OpenWrt to the newest
+  commit of its release branch, runs the same checks on that, and pushes it
+  to the default branch if they all pass.
 
 Building needs unprivileged user namespaces inside the Nix sandbox (the
 OpenWrt build runs in bubblewrap). Ubuntu restricts them with AppArmor; CI
@@ -131,6 +135,7 @@ nix/router-config.nix          settings -> uci-defaults script and files overlay
 nix/uci.nix                    UCI rendering helpers
 nix/source-build.nix           OpenWrt from source: toolchain, platforms, images
 nix/source-build-host-deps.py  sources the build needs that `make download` skips
+nix/source-build-record-download.py  stand-in downloader that records requests
 nix/images.nix                 router image and QEMU test image: packages, files
 nix/tests.nix                  test derivations
 nix/apps.nix                   deploy and set-wifi-password
@@ -139,10 +144,10 @@ tests/                         test programs (Python, standard library only)
 
 ## Updating OpenWrt
 
-1. Update `nix/release.nix`:
-   - `version` and `openwrtCommit`, the OpenWrt commit to build: a release
-     tag, or a newer commit of its branch for the fixes since.
-   - `source.hash`, and the values in `source.downloadsHashes` set to a
-     dummy hash such as `sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=`;
-     the build fails with the correct ones.
-2. `nix flake check -L`.
+`nix flake update openwrt` moves to the newest commit of the release branch
+(the nightly CI job does this, see above); nothing else needs changing.
+`nix flake check -L` then rebuilds and tests everything.
+
+Moving to the next release series (26.x) is a deliberate step: change the
+branch of the `openwrt` input in `flake.nix`, review `nix/release.nix` and
+the build options in `nix/source-build.nix`, and run the checks.

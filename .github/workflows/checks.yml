@@ -42,11 +42,10 @@ jobs:
           name: ${{ inputs.flake-artifact }}
           path: .
 
-      - name: Install Nix
-        uses: cachix/install-nix-action@a49548c11d9846ad46ecc0115273879b045f001c # v31.10.7
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+      # Evaluating the checks already builds something: the lists of source
+      # tarballs, recorded by running OpenWrt's `make download` (see
+      # nix/source-build.nix). So this job needs the same setup as a build.
+      - uses: ./.github/actions/nix
 
       - name: List checks
         id: list

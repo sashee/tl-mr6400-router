@@ -1,14 +1,7 @@
-# Facts about the pinned OpenWrt release. Everything that changes when
-# moving to a new OpenWrt version lives here.
+# The machines OpenWrt is built for. The OpenWrt source itself is the flake
+# input `openwrt` (flake.nix): its commit is pinned in flake.lock, and the
+# source tarballs and their hashes come from it (nix/source-build.nix).
 {
-  version = "25.12.6";
-
-  # The commit of openwrt.git that is built (nix/source-build.nix): the
-  # commit tagged v25.12.6. OpenWrt's package feeds keep receiving fixes from
-  # the release branch (openwrt-25.12); a newer commit of that branch has
-  # them.
-  openwrtCommit = "64900e756efa667774214f9c6b17c113222e01f7";
-
   # The router.
   router = {
     target = "ramips";
@@ -24,16 +17,5 @@
   qemu = {
     target = "malta";
     variant = "le";
-  };
-
-  source = {
-    # The source tree at openwrtCommit.
-    hash = "sha256-BsZuOH7MP3x9W6upca9XV3AI71iVAuWM8hEXe7HZCYM=";
-    # The source tarballs each build layer downloads.
-    downloadsHashes = {
-      toolchain = "sha256-chogShBXD3tKuoVBqGB+Bumw4q1VJI+KW2Z/snDHiH4=";
-      router = "sha256-CpGSq2hyUm9+r4cNU87jMcuMS8sR0hnqqfGwG/+JK1Y=";
-      qemu = "sha256-MBrfbEMJwAIaeTvPyEch6NBn5az+sExH6lRKd5W+0iM=";
-    };
   };
 }
