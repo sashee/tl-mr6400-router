@@ -48,3 +48,10 @@
 * pdptype: `ip`
     * this needs to be updated once ipv6 becomes supported by carrier
 * auth: `none`
+
+## mcp-register
+
+* the `mcp-register` binary coming from `https://github.com/sashee/dotfiles`
+* on the PATH
+* optimized for flash size
+    * stays PIE executable

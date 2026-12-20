@@ -94,10 +94,17 @@ def router_args(disk):
     ]
 
 
+def wait_for_boot(ssh):
+    """SSH answers before procd has started every service, and a reboot
+    requested before then can get lost; wait until the boot has finished."""
+    ssh.wait(timeout=900)
+    ssh("while ! logread | grep -q 'init complete'; do sleep 1; done", timeout=300)
+
+
 def boot_router(name):
     machine = Machine(name, router_args(pristine_disk(name)), WORK)
     ssh = Ssh(KEY, PORTS["lan_ssh"])
-    ssh.wait(timeout=900)
+    wait_for_boot(ssh)
     STATE.update(machine=machine, ssh=ssh)
     return machine, ssh
 
@@ -267,6 +274,16 @@ def test_firewall_blocks_dns_from_lte_side():
     assert f"{ROUTER_WAN}:53 " in ssh("netstat -ltn"), "precondition: dnsmasq on the WAN address"
     answer = resolve_over_tcp(PORTS["wan_dns"], LOCAL_NAME)
     assert answer is None, f"DNS answered from the LTE side: {answer}"
+    # Control: with the firewall opened for it, the same query is answered,
+    # so the refusal above comes from the firewall, not from the test setup.
+    ssh("nft insert rule inet fw4 input_wan tcp dport 53 accept")
+    try:
+        answer = resolve_over_tcp(PORTS["wan_dns"], LOCAL_NAME)
+        assert answer == ["127.0.0.1"], f"no DNS answer from the LTE side with the firewall open: {answer}"
+    finally:
+        ssh("/etc/init.d/firewall reload")
+    answer = resolve_over_tcp(PORTS["wan_dns"], LOCAL_NAME)
+    assert answer is None, f"DNS still answered from the LTE side after the firewall reload: {answer}"
 
 
 def test_firewall_configuration():
@@ -503,7 +520,12 @@ uci_apply_defaults
 """
 
 
+def host_keys():
+    return ssh("sha256sum /etc/dropbear/dropbear_*_host_key")
+
+
 def test_upgrade_keeps_wifi_password_and_restores_settings():
+    keys_before = host_keys()
     ssh(DRIFT)
     backup = STATE["ssh"].run("sysupgrade -b /tmp/backup.tgz >/dev/null && cat /tmp/backup.tgz",
                               stdin=b"").stdout
@@ -514,10 +536,13 @@ def test_upgrade_keeps_wifi_password_and_restores_settings():
     upgraded(APPLY_UPGRADE)
     mark = machine.console.position()
     upgraded.run("reboot", check=False)
+    machine.console.wait_for(r"reboot: Restarting system", 120, mark)
     machine.console.wait_for(r"Please press Enter to activate this console", 900, mark)
-    upgraded.wait(timeout=900)
+    wait_for_boot(upgraded)
 
     assert_equal(ssh("uname -n").strip(), EXPECT["hostname"], "hostname")
+    # Otherwise SSH clients would refuse the router after every upgrade.
+    assert_equal(host_keys(), keys_before, "SSH host keys")
     assert_equal(export("firewall"), EXPECT["firewall"], "firewall configuration")
     assert_equal(export("dropbear"), EXPECT["dropbear"], "dropbear configuration")
     assert_equal(ssh("cat /etc/dropbear/authorized_keys").splitlines(),

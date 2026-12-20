@@ -1,6 +1,5 @@
-# The files overlay of the image: the custom dropbear binary, a helper to set
-# the Wi-Fi password and the uci-defaults script that applies the router
-# configuration.
+# The files overlay of the image: a helper to set the Wi-Fi password and the
+# uci-defaults script that applies the router configuration.
 #
 # The uci-defaults script runs on the first boot after every flash and every
 # sysupgrade, after OpenWrt generated its board defaults and after a kept
@@ -303,11 +302,11 @@ in
 {
   inherit boards firewall dropbear scriptPath;
 
-  # Files overlay for the ImageBuilder.
+  # Files overlay for the image.
   # board: one of the attribute names of `boards`.
   # extraAuthorizedKeyFiles: public key files added to the configured keys
   # (used for the test key of the VM tests).
-  files = { board, dropbearBinary, extraAuthorizedKeyFiles ? [ ] }:
+  files = { board, extraAuthorizedKeyFiles ? [ ] }:
     let
       script = pkgs.writeText "99-router-config" (lib.concatStringsSep "\n" (scriptLines {
         inherit board;
@@ -321,10 +320,6 @@ in
         substituteInPlace $out${scriptPath} \
           --replace-fail @extraAuthorizedKeys@ "$(cat ${lib.escapeShellArgs extraAuthorizedKeyFiles})"
       ''}
-      install -Dm0755 ${dropbearBinary} $out/usr/sbin/dropbear
       install -Dm0755 ${wifiPassword} $out/usr/sbin/wifi-password
     '';
-
-  # The ImageBuilder copies the overlay without permissions.
-  fixPermissions = "chmod 0755 files/usr/sbin/dropbear files/usr/sbin/wifi-password";
 }

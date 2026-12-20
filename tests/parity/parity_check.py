@@ -1,0 +1,116 @@
+"""The router image and the QEMU image of the VM tests contain the same
+packages, built the same way.
+
+Both are built from the same OpenWrt commit with the same toolchain and
+package options (nix/source-build.nix), so every package both images contain
+must have the same version and byte-identical files: programs, libraries,
+scripts and data. That is what lets the VM tests stand in for the router.
+
+Usage: parity_check.py CONFIG.json
+"""
+
+import hashlib
+import json
+import pathlib
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+
+from harness import parse_manifest, run_tests  # noqa: E402
+from rootfs import extract_rootfs  # noqa: E402
+
+CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
+WORK = pathlib.Path(tempfile.mkdtemp())
+
+# The programs the VM tests exercise; they must be in both images, or the
+# comparison would silently skip them.
+EXERCISED = [
+    "bin/busybox",
+    "lib/libc.so",
+    "sbin/netifd",
+    "sbin/procd",
+    "sbin/ubusd",
+    "usr/bin/ucode",
+    "usr/sbin/dnsmasq",
+    "usr/sbin/dropbear",
+    "usr/sbin/nft",
+    "usr/sbin/odhcpd",
+    "usr/sbin/wpad",
+]
+
+
+def target_specific(package):
+    """Packages that differ between targets by design, so not compared:
+    the kernel and its modules (different kernels), base-files (the
+    target's board detection, upgrade and preinit scripts) and mtd, which
+    builds in the target's flash handling (-Dtarget_<board>, see
+    package/system/mtd/Makefile; the QEMU machine has no flash)."""
+    return package in ("kernel", "base-files", "mtd") or package.startswith("kmod-")
+
+
+def only(directory, pattern):
+    matches = sorted(pathlib.Path(directory).glob(pattern))
+    assert len(matches) == 1, f"expected one {pattern} in {directory}, got {matches}"
+    return matches[0]
+
+
+def package_files(root):
+    """{package: [file paths relative to root]} from the package file lists."""
+    return {
+        path.stem: [line.lstrip("/") for line in path.read_text().splitlines() if line]
+        for path in (root / "lib/apk/packages").glob("*.list")
+    }
+
+
+def fingerprint(path):
+    """What a file is: the target of a symlink, or the hash of a file."""
+    if path.is_symlink():
+        return "-> " + str(path.readlink())
+    if path.is_file():
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    return "missing"
+
+
+ROUTER_ROOT = extract_rootfs(
+    only(CONFIG["router"], "*-squashfs-sysupgrade.bin"), WORK / "router", CONFIG["unsquashfs"])
+QEMU_ROOT = extract_rootfs(
+    only(CONFIG["qemu"], "*-rootfs-squashfs.img.gz"), WORK / "qemu", CONFIG["unsquashfs"])
+ROUTER = package_files(ROUTER_ROOT)
+QEMU = package_files(QEMU_ROOT)
+SHARED = sorted(p for p in ROUTER.keys() & QEMU.keys() if not target_specific(p))
+
+
+def test_exercised_programs_are_in_both_images():
+    missing = {name: [p for p in EXERCISED if not (root / p).is_file()]
+               for name, root in [("router", ROUTER_ROOT), ("QEMU", QEMU_ROOT)]}
+    assert not any(missing.values()), f"missing programs: {missing}"
+
+
+def test_shared_packages_have_the_same_versions():
+    router = parse_manifest(only(CONFIG["router"], "*.manifest").read_text())
+    qemu = parse_manifest(only(CONFIG["qemu"], "*.manifest").read_text())
+    differing = {p: (router[p], qemu[p]) for p in SHARED if router[p] != qemu[p]}
+    assert not differing, f"package versions differ (router, QEMU): {differing}"
+
+
+def test_shared_packages_have_identical_files():
+    print(f"comparing {len(SHARED)} packages, "
+          f"{sum(len(ROUTER[p]) for p in SHARED)} files")
+    print(f"only in the router image: {sorted(ROUTER.keys() - QEMU.keys())}")
+    print(f"only in the QEMU image: {sorted(QEMU.keys() - ROUTER.keys())}")
+    differing = {
+        package: files
+        for package in SHARED
+        if (files := [f for f in ROUTER[package]
+                      if fingerprint(ROUTER_ROOT / f) != fingerprint(QEMU_ROOT / f)])
+    }
+    assert not differing, f"files that differ between the router and the QEMU image: {differing}"
+
+
+if __name__ == "__main__":
+    run_tests([
+        test_exercised_programs_are_in_both_images,
+        test_shared_packages_have_the_same_versions,
+        test_shared_packages_have_identical_files,
+    ])

@@ -5,7 +5,9 @@
 #             emulated with proot + qemu-user on its real root filesystem
 #   vm        the QEMU (malta) image booted in QEMU: SSH, firewall, LAN
 #             client (DHCP, DNS, IPv6, NAT), Wi-Fi (WPA2/WPA3) and upgrade
-{ pkgs, lib, uci, settings, routerConfig, release, images, dropbear, apps }:
+#   parity    the router and the QEMU image contain the same userland
+#             binaries, so the vm check tests what gets deployed
+{ pkgs, lib, uci, settings, routerConfig, release, images, dropbearOptions, apps }:
 
 let
   # Everything the tests compare against, derived from the same Nix values
@@ -31,6 +33,7 @@ let
       "kmod-usb-net-qmi-wwan"
     ];
     postQuantumKex = [ "mlkem768x25519-sha256" "sntrup761x25519-sha512" ];
+    inherit dropbearOptions;
     inherit (release.router) maxImageBytes;
   };
 
@@ -57,7 +60,8 @@ in
     script = "${../tests}/image/image_check.py";
     config = {
       image = images.router;
-      dropbear = "${dropbear}/bin/dropbear";
+      # The configuration the router image's packages were built with.
+      buildConfig = "${images.router.platform}/nix-build-info/.config";
       unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
     };
   };
@@ -82,6 +86,15 @@ in
       testPublicKey = "${images.testKey}/id_ed25519.pub";
       # The laptop-side command, run against the VM.
       setWifiPassword = apps.set-wifi-password.program;
+    };
+  };
+
+  parity = runTest "parity" {
+    script = "${../tests}/parity/parity_check.py";
+    config = {
+      router = images.router;
+      qemu = images.qemu;
+      unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
     };
   };
 }

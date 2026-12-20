@@ -3,7 +3,6 @@
 Usage: image_check.py CONFIG.json
 """
 
-import hashlib
 import json
 import os
 import pathlib
@@ -13,7 +12,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 from harness import assert_equal, parse_manifest, run_tests  # noqa: E402
-from rootfs import extract_rootfs  # noqa: E402
+from rootfs import extract_rootfs, squashfs_end  # noqa: E402
 
 CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
 EXPECT = CONFIG["expectations"]
@@ -37,8 +36,28 @@ def test_image_fits_in_flash():
     print(f"image size {size} bytes, {EXPECT['maxImageBytes'] - size} bytes left for settings")
 
 
-def test_tftp_recovery_image_exists():
-    assert only("*-squashfs-tftp-recovery.bin").stat().st_size > 0
+# The bootloader's TFTP recovery (U-Boot 1.1.3 of the stock firmware) skips
+# the first 128 KiB of tp_recovery.bin and writes the next 0x7a0000 bytes to
+# the firmware partition.
+RECOVERY_SKIPPED = 128 * 1024
+# The TP-Link header in front of the kernel; its factory and upgrade variants
+# differ.
+TPLINK_HEADER = 0x200
+
+
+def test_tftp_recovery_image_installs_the_tested_firmware():
+    """What TFTP recovery writes is the sysupgrade image's kernel and root
+    filesystem, which the other checks test."""
+    recovery = only("*-squashfs-tftp-recovery.bin").read_bytes()
+    assert_equal(len(recovery), RECOVERY_SKIPPED + EXPECT["maxImageBytes"],
+                 "size of the TFTP recovery image")
+    assert recovery[:RECOVERY_SKIPPED] == bytes(RECOVERY_SKIPPED), \
+        "the 128 KiB the bootloader skips are not padding"
+    firmware = recovery[RECOVERY_SKIPPED:]
+    upgrade = SYSUPGRADE.read_bytes()
+    end = squashfs_end(upgrade)
+    assert firmware[TPLINK_HEADER:end] == upgrade[TPLINK_HEADER:end], \
+        "the TFTP recovery image's kernel and root filesystem differ from the sysupgrade image's"
 
 
 def test_removed_packages_are_absent():
@@ -62,11 +81,12 @@ def test_required_packages_are_present():
     assert not missing, f"packages missing from image (a failed install is ignored by the builder): {missing}"
 
 
-def test_dropbear_is_the_rebuilt_binary():
-    in_image = (ROOT / "usr/sbin/dropbear").read_bytes()
-    built = pathlib.Path(CONFIG["dropbear"]).read_bytes()
-    assert_equal(hashlib.sha256(in_image).hexdigest(), hashlib.sha256(built).hexdigest(),
-                 "sha256 of /usr/sbin/dropbear")
+def test_dropbear_is_built_with_the_required_options():
+    """OpenWrt leaves Ed25519 and post-quantum key exchange out of dropbear on
+    small-flash targets like this one; the build must turn them on."""
+    config = pathlib.Path(CONFIG["buildConfig"]).read_text().splitlines()
+    missing = [o for o in EXPECT["dropbearOptions"] if f"CONFIG_{o}=y" not in config]
+    assert not missing, f"dropbear options not enabled in the build configuration: {missing}"
     assert os.access(ROOT / "usr/sbin/dropbear", os.X_OK), "dropbear is not executable"
 
 
@@ -91,12 +111,12 @@ def test_wifi_password_helper_is_executable():
 if __name__ == "__main__":
     run_tests([
         test_image_fits_in_flash,
-        test_tftp_recovery_image_exists,
+        test_tftp_recovery_image_installs_the_tested_firmware,
         test_removed_packages_are_absent,
         test_no_web_interface,
         test_no_package_manager,
         test_required_packages_are_present,
-        test_dropbear_is_the_rebuilt_binary,
+        test_dropbear_is_built_with_the_required_options,
         test_dropbear_supports_ed25519_and_post_quantum_kex,
         test_configuration_script_is_installed,
         test_wifi_password_helper_is_executable,

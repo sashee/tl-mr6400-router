@@ -21,13 +21,26 @@ Both `nix run` commands take an optional SSH target, default
 
 ## What the image contains
 
-- **Image builder**: the official OpenWrt ImageBuilder via
-  [nix-openwrt-imagebuilder](https://github.com/astro/nix-openwrt-imagebuilder);
-  all packages are the official binaries, except `dropbear`.
-- **dropbear** is rebuilt with the official OpenWrt SDK (`nix/dropbear.nix`).
-  OpenWrt's build for small-flash devices lacks Ed25519 keys and post-quantum
-  key exchange; the rebuild enables Ed25519, ML-KEM768 and sntrup761 and is
-  otherwise the same package.
+- **Built from source**: OpenWrt at the commit pinned in `nix/release.nix`
+  (`nix/source-build.nix`), in layers, so that a change rebuilds only what
+  depends on it:
+
+  | Layer | Contents | Also rebuilt when | Build time |
+  |---|---|---|---|
+  | `openwrt-toolchain` | host tools, cross toolchain | OpenWrt commit or nixpkgs change | ~30 min |
+  | `openwrt-platform-router`, `openwrt-platform-qemu` | per machine: kernel, packages, an ImageBuilder with all of them | package selection or build options change | ~12 min each |
+  | `image`, `qemu-image` | a platform's ImageBuilder run with the package selection and the configuration | the settings change | ~20 s each |
+
+  The QEMU machine of the VM tests (`malta`) has the router's CPU, so it
+  shares the toolchain, and is built with the router's package options, so
+  that the VM tests run the router's binaries (the `parity` check). Times are
+  from a 12-core machine. The source tarballs are downloaded once per layer,
+  pinned by hash in `nix/release.nix`.
+- **Package versions** are those of the pinned commit. OpenWrt's package
+  feeds keep receiving fixes from the release branch (`openwrt-25.12`); to
+  get them, pin a newer commit of that branch.
+- **dropbear** is built with Ed25519, ML-KEM768 and sntrup761, which
+  OpenWrt leaves out on small-flash devices.
 - **Removed packages**: package manager, PPP, HTTPS client libraries
   (`nix/settings.nix`). No web interface.
 - **Configuration**: `nix/settings.nix` holds the values from the spec;
@@ -58,13 +71,14 @@ So:
 
 ## Tests
 
-`nix flake check` runs three layers (`nix/tests.nix`):
+`nix flake check` runs these checks (`nix/tests.nix`):
 
 | Check | What it does |
 |---|---|
-| `image` | Static checks of the router image: size against the flash limit, required and forbidden packages (the image builder ignores failed package installs), the rebuilt dropbear and its algorithms, installed files. |
-| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps for `tplink,tl-mr6400-v5` under `proot` + `qemu-mipsel`: board detection, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b`. |
-| `vm` | Boots the image built for OpenWrt's QEMU target (`malta`: same CPU architecture and packages, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), DNS, the firewall from the LTE side, DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and undoes manual changes. |
+| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files. |
+| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps for `tplink,tl-mr6400-v5` under `proot` + `qemu-mipsel`: board detection, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b`. |
+| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
+| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, so that the `vm` check tests what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
 
 To run a test outside the sandbox (e.g. while debugging):
 
@@ -77,8 +91,10 @@ python3 tests/vm/router_test.py $(nix build --print-out-paths .#checks.x86_64-li
 These need the real router; see the checklist in
 [docs/install.md](docs/install.md#after-the-first-boot):
 
-- TFTP installation, the flash layout, `sysupgrade` on the real flash
-- the LTE modem and the carrier (the VM uses an Ethernet stand-in)
+- TFTP installation and `sysupgrade` writing the real flash (the images'
+  layout and the upgrade check before it are tested)
+- the LTE modem and the carrier: QMI is only checked as configuration (the
+  VM uses an Ethernet stand-in with DHCP)
 - the MT7628 switch (which jack is which port), the real radio, LEDs,
   buttons
 - kernel differences between the router and QEMU (for example, the router's
@@ -88,22 +104,24 @@ These need the real router; see the checklist in
 
 ```
 flake.nix
-nix/release.nix        pinned OpenWrt release: versions, URLs, hashes
-nix/settings.nix       router settings from the spec
-nix/router-config.nix  settings -> uci-defaults script and files overlay
-nix/uci.nix            UCI rendering helpers
-nix/dropbear.nix       dropbear rebuilt with the OpenWrt SDK
-nix/openwrt.nix        ImageBuilder wrapper (adds the QEMU malta target)
-nix/images.nix         router image and QEMU test image
-nix/tests.nix          test derivations
-nix/apps.nix           deploy and set-wifi-password
-tests/                 test programs (Python, standard library only)
+nix/release.nix                pinned OpenWrt release: versions, URLs, hashes
+nix/settings.nix               router settings from the spec
+nix/router-config.nix          settings -> uci-defaults script and files overlay
+nix/uci.nix                    UCI rendering helpers
+nix/source-build.nix           OpenWrt from source: toolchain, platforms, images
+nix/source-build-host-deps.py  sources the build needs that `make download` skips
+nix/images.nix                 router image and QEMU test image: packages, files
+nix/tests.nix                  test derivations
+nix/apps.nix                   deploy and set-wifi-password
+tests/                         test programs (Python, standard library only)
 ```
 
 ## Updating OpenWrt
 
-1. Update `nix/release.nix`: version, the commit of the SDK's base feed
-   (`feeds.conf.default` in the SDK), SDK and dropbear hashes, malta hashes
-   and default packages.
-2. `nix flake update openwrt-imagebuilder` for the new package hashes.
-3. `nix flake check -L`.
+1. Update `nix/release.nix`:
+   - `version` and `openwrtCommit`, the OpenWrt commit to build: a release
+     tag, or a newer commit of its branch for the fixes since.
+   - `source.hash`, and the values in `source.downloadsHashes` set to a
+     dummy hash such as `sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=`;
+     the build fails with the correct ones.
+2. `nix flake check -L`.

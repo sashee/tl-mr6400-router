@@ -219,6 +219,25 @@ def test_second_boot_keeps_configuration():
     check_wireless(root, key=None)
 
 
+def test_router_accepts_the_image_for_upgrade():
+    """What `nix run .#deploy` runs on the router before upgrading: the
+    image's own `sysupgrade -T` (board and compatibility in the image
+    metadata), on the system the image set up."""
+    root = FIRST["root"]
+    shutil.copy(IMAGE, root / "tmp/upgrade.bin")
+    try:
+        sh(root, "sysupgrade -T /tmp/upgrade.bin")
+        # Control: the same check refuses the image on another board.
+        verdict = sh(root, """
+            echo tplink,tl-mr6400-v4 > /tmp/sysinfo/board_name
+            if sysupgrade -T /tmp/upgrade.bin >/dev/null 2>&1; then echo accepted; else echo refused; fi
+            echo tplink,tl-mr6400-v5 > /tmp/sysinfo/board_name
+        """)
+        assert_equal(verdict.strip(), "refused", "sysupgrade -T on another board")
+    finally:
+        (root / "tmp/upgrade.bin").unlink()
+
+
 # --- scenario 2: upgrade keeping the configuration --------------------------
 
 PASSWORD = "correct horse battery staple"
@@ -301,6 +320,7 @@ if __name__ == "__main__":
         test_first_boot_ssh,
         test_first_boot_wifi_is_off_without_password,
         test_second_boot_keeps_configuration,
+        test_router_accepts_the_image_for_upgrade,
         test_wifi_password_helper_enables_access_point,
         test_wifi_password_helper_rejects_short_password,
         test_upgrade_keeping_settings_succeeds,

@@ -3,13 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    openwrt-imagebuilder = {
-      url = "github:astro/nix-openwrt-imagebuilder";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
-  outputs = { self, nixpkgs, openwrt-imagebuilder }:
+  outputs = { self, nixpkgs }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -18,21 +14,18 @@
       release = import ./nix/release.nix;
       settings = import ./nix/settings.nix;
       uci = import ./nix/uci.nix { inherit lib; };
-      openwrt = import ./nix/openwrt.nix {
-        inherit pkgs lib release;
-        imagebuilder = openwrt-imagebuilder;
-      };
       routerConfig = import ./nix/router-config.nix { inherit pkgs lib uci settings; };
-      dropbear = import ./nix/dropbear.nix { inherit pkgs lib release; };
+      sourceBuild = import ./nix/source-build.nix { inherit pkgs lib release; };
       images = import ./nix/images.nix {
-        inherit pkgs lib openwrt release settings routerConfig dropbear;
+        inherit pkgs settings routerConfig sourceBuild;
       };
       apps = import ./nix/apps.nix {
         inherit pkgs;
         image = images.router;
       };
       tests = import ./nix/tests.nix {
-        inherit pkgs lib uci settings routerConfig release images dropbear apps;
+        inherit pkgs lib uci settings routerConfig release images apps;
+        inherit (sourceBuild) dropbearOptions;
       };
     in
     {
@@ -40,7 +33,10 @@
         default = images.router;
         image = images.router;
         qemu-image = images.qemu;
-        inherit dropbear;
+        # The layers below the images (nix/source-build.nix).
+        openwrt-toolchain = sourceBuild.toolchain;
+        openwrt-platform-router = sourceBuild.platforms.router;
+        openwrt-platform-qemu = sourceBuild.platforms.qemu;
       };
 
       apps.${system} = apps;
