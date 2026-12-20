@@ -1,9 +1,10 @@
 name: Update flake
 
-# Nightly: move nixpkgs to the latest stable NixOS release when a new one is out
-# (see .github/scripts/nixpkgs-release.sh), otherwise to the latest commit of the
-# release it already tracks, OpenWrt to the latest commit of its release
-# branch and dotfiles (mcp-register) to the latest commit of master; commit
+# Nightly: move nixpkgs to the latest stable NixOS release and OpenWrt to the
+# latest release branch whose YY.MM.0 is out, when a new one is out (see
+# .github/scripts/release-bump.sh), otherwise each to the latest commit of the
+# release it already tracks, and dotfiles (mcp-register) to the latest commit
+# of master; commit
 # that, run every check against the commit, and push exactly that commit to
 # the default branch if they all pass. The commit travels between jobs as a
 # git bundle (.github/actions/candidate), so what lands is the commit that was
@@ -56,17 +57,23 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Bump the release, or update within it
+      - name: Bump the releases, or update within them
         id: update
         run: |
-          releases=$(.github/scripts/nixpkgs-release.sh flake.nix)
-          read -r from to <<<"$releases"
+          # Assigned one by one, so a failing bump fails the step.
+          nixpkgs=$(.github/scripts/release-bump.sh nixpkgs flake.nix)
+          openwrt=$(.github/scripts/release-bump.sh openwrt flake.nix)
           nix flake update
-          if [ "$from" != "$to" ]; then
-            message="nixpkgs: nixos-$from -> nixos-$to"
-          else
-            message="update flake lock"
-          fi
+          # "<name>: <branch>-<from> -> <branch>-<to>" if the release changed.
+          bump() {
+            local from to
+            read -r from to <<<"$3"
+            if [ "$from" != "$to" ]; then
+              echo "$1: $2-$from -> $2-$to"
+            fi
+          }
+          bumps=$({ bump nixpkgs nixos "$nixpkgs"; bump openwrt openwrt "$openwrt"; } | paste -sd ';' | sed 's/;/, /g')
+          message=${bumps:-update flake lock}
           if git diff --quiet -- flake.nix flake.lock; then
             changed=false
           else
