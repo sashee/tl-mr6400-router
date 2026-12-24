@@ -35,11 +35,11 @@
     "openwrt": {
       "flake": false,
       "locked": {
-        "lastModified": 1797963824,
-        "narHash": "sha256-VEDgzbQZ8QfKTmp+ujH4jl4kDS9loej9PRATrXgiFl4=",
+        "lastModified": 1798066679,
+        "narHash": "sha256-J3sBeXiU6mqLu6s7kLEbn6j3ed9+KudOv94NTNfoQq8=",
         "owner": "openwrt",
         "repo": "openwrt",
-        "rev": "819fd807c8fab2a21afd4bc4806e7e89737f6c08",
+        "rev": "446ac3d79a80a3c0097c1e357f45537c3b095c2d",
         "type": "github"
       },
       "original": {
