@@ -87,8 +87,12 @@ let
   # Wi-Fi access point without wpa_supplicant, plus an ImageBuilder that
   # carries all built packages (CONFIG_IB_STANDALONE, the default). The images
   # remove the packages they do not want.
+  #
+  # No initramfs kernel (a second kernel with the root filesystem built in,
+  # which nothing here uses): the kernel's configuration and symbols in
+  # nix-build-info are then the flash kernel's.
   platformOptions = map (o: "CONFIG_${o}=y") dropbearOptions ++ sandboxOptions
-    ++ [ "CONFIG_PACKAGE_hostapd-basic-mbedtls=m" "CONFIG_IB=y" ];
+    ++ [ "CONFIG_PACKAGE_hostapd-basic-mbedtls=m" "CONFIG_IB=y" "# CONFIG_TARGET_ROOTFS_INITRAMFS is not set" ];
 
   fhs = pkgs.runCommand "openwrt-build-fhs" { } ''
     mkdir -p $out/bin $out/usr/bin
@@ -270,10 +274,14 @@ let
   });
 
   # Kernel, packages and an ImageBuilder with all of them for `machine`, on
-  # top of the toolchain layer. `makeFlags` are added to every make run.
-  mkPlatform = { name, machine, config, makeFlags ? "", passthru ? { } }:
+  # top of the toolchain layer. `kernelConfig` lines are added to the
+  # target's kernel configuration (target/linux/<target>/config-<version>,
+  # which overrides the generic one), `kernelPatches` to the target's kernel
+  # patches. `makeFlags` are added to every make run.
+  mkPlatform = { name, machine, config, kernelConfig ? [ ], kernelPatches ? [ ], makeFlags ? "", passthru ? { } }:
     let
       inherit (machine) target variant;
+      kernelConfigFile = pkgs.writeText "openwrt-${name}-kernel-config" (lib.concatLines kernelConfig);
       sources = downloads {
         inherit name config;
         # package/download skips packages that are only build dependencies.
@@ -293,6 +301,17 @@ let
         cp -r --preserve=timestamps ${toolchain}/staging_dir .
         chmod -R u+w staging_dir
         ${configure config}
+        ${lib.optionalString (kernelConfig != [ ]) ''
+          for file in target/linux/${target}/config-[0-9]*; do
+            cat ${kernelConfigFile} >> "$file"
+          done
+        ''}
+        ${lib.concatMapStrings (patch: ''
+          for file in target/linux/${target}/config-[0-9]*; do
+            mkdir -p "target/linux/${target}/patches-''${file##*/config-}"
+            cp ${patch} "target/linux/${target}/patches-''${file##*/config-}/${baseNameOf patch}"
+          done
+        '') kernelPatches}
         cp -rL ${sources} dl
         chmod -R u+w dl
         # The ImageBuilder tarball is unpacked right away (installPhase);
@@ -315,6 +334,9 @@ let
         mkdir $out/nix-build-info
         cp .config timings.txt $out/nix-build-info/
         cp build_dir/target-*/linux-*_*/linux-[0-9]*/.config $out/nix-build-info/kernel.config
+        # The kernel's symbol addresses: where it expects the appended
+        # device tree, its entry point and its end (tests/image).
+        cp build_dir/target-*/linux-*_*/linux-[0-9]*/System.map $out/nix-build-info/System.map
         runHook postInstall
       '';
       passthru = { inherit sources machine; } // passthru;
@@ -347,7 +369,9 @@ let
       config = targetConfig release.qemu ++ platformOptions
         ++ map (p: "CONFIG_PACKAGE_${p}=m") qemuTestPackages
         # The router's values for options whose defaults depend on the
-        # target being small-flash, which malta is not.
+        # target being small-flash, which malta is not: of packages, and of
+        # the kernel (config/Config-kernel.in; the parity check compares
+        # all of OpenWrt's kernel options).
         ++ [
           "CONFIG_PKG_ASLR_PIE_NONE=y"
           "# CONFIG_PKG_ASLR_PIE_REGULAR is not set"
@@ -355,7 +379,50 @@ let
           "# CONFIG_DROPBEAR_SFTPSERVER is not set"
           "# CONFIG_DROPBEAR_SK_KEYS is not set"
           "# CONFIG_DROPBEAR_ECDSA is not set"
+          "# CONFIG_KERNEL_AIO is not set"
+          "# CONFIG_KERNEL_CGROUPS is not set"
+          "CONFIG_KERNEL_CC_OPTIMIZE_FOR_SIZE=y"
+          "# CONFIG_KERNEL_CC_OPTIMIZE_FOR_PERFORMANCE is not set"
+          "# CONFIG_KERNEL_DEBUG_INFO is not set"
+          "# CONFIG_KERNEL_ELF_CORE is not set"
+          "# CONFIG_KERNEL_EROFS_FS_SECURITY is not set"
+          "# CONFIG_KERNEL_EROFS_FS_XATTR is not set"
+          "# CONFIG_KERNEL_EXT4_FS_SECURITY is not set"
+          "# CONFIG_KERNEL_F2FS_FS_SECURITY is not set"
+          "# CONFIG_KERNEL_FANOTIFY is not set"
+          "# CONFIG_KERNEL_FHANDLE is not set"
+          "# CONFIG_KERNEL_IPV6_SEG6_LWTUNNEL is not set"
+          "# CONFIG_KERNEL_JFFS2_FS_SECURITY is not set"
+          "# CONFIG_KERNEL_KALLSYMS is not set"
+          "# CONFIG_KERNEL_KEYS is not set"
+          "# CONFIG_KERNEL_MPTCP is not set"
+          "# CONFIG_KERNEL_NET_L3_MASTER_DEV is not set"
+          "# CONFIG_KERNEL_NF_CONNTRACK_TIMEOUT is not set"
+          "# CONFIG_KERNEL_POSIX_MQUEUE is not set"
+          "CONFIG_KERNEL_PROC_STRIPPED=y"
+          "CONFIG_KERNEL_SQUASHFS_FRAGMENT_CACHE_SIZE=2"
+          "# CONFIG_KERNEL_SWAP is not set"
+          "# CONFIG_KERNEL_UBIFS_FS_SECURITY is not set"
         ];
+      # The flash test (tests/flash) boots the router's root filesystem
+      # from a disk that stands in for the router's flash chip: block2mtd
+      # turns the disk into a flash device at boot, the kernel command line
+      # partitions it like the router's device tree does, and the kernel
+      # splits the firmware partition with the router's TP-Link parser.
+      kernelConfig = [
+        "CONFIG_MTD_BLOCK2MTD=y"
+        "CONFIG_MTD_CMDLINE_PARTS=y"
+        "CONFIG_MTD_SPLIT_FIRMWARE=y"
+        "CONFIG_MTD_SPLIT_TPLINK_FW=y"
+        # The router's squashfs decompressor (ramips' kernel configuration),
+        # so that the root filesystem is read the way the router reads it.
+        "CONFIG_SQUASHFS_COMPILE_DECOMP_SINGLE=y"
+        "# CONFIG_SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU is not set"
+      ];
+      # block2mtd's reads must not wait inside the bio submission of the
+      # flash device's block driver (mtdblock), where the root filesystem
+      # is read: see the patch.
+      kernelPatches = [ ./qemu-kernel-patches/990-block2mtd-read-outside-bio-submission.patch ];
       # mac80211-hwsim, the simulated radios, selects 802.11ax and 802.11be
       # support, which changes how hostapd is compiled (the only package that
       # reads these options); compile it as for the router.

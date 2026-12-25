@@ -32,6 +32,7 @@
         or (throw "no commit to record in /etc/build-info: build from a git checkout of this repository");
 
       release = import ./nix/release.nix;
+      hardware = import ./nix/hardware.nix;
       settings = import ./nix/settings.nix;
       uci = import ./nix/uci.nix { inherit lib; };
       routerConfig = import ./nix/router-config.nix { inherit pkgs lib uci settings; };
@@ -49,7 +50,7 @@
         image = images.router;
       };
       tests = import ./nix/tests.nix {
-        inherit pkgs lib uci settings routerConfig release images apps revision;
+        inherit pkgs lib uci settings routerConfig release hardware images apps revision;
         inherit (sourceBuild) dropbearOptions;
         mcpLaptop = mcpRegister.laptop;
       };

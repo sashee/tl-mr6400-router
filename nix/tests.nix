@@ -7,9 +7,13 @@
 #             ssh-mcp, service sandboxes, firewall, LAN client (DHCP, DNS,
 #             IPv6, NAT), Wi-Fi (WPA2/WPA3) and upgrade
 #   parity    the router and the QEMU image contain the same userland
-#             binaries and their kernels the same sandbox features, so the
-#             vm check tests what gets deployed
-{ pkgs, lib, uci, settings, routerConfig, release, images, dropbearOptions, apps, mcpLaptop, revision }:
+#             binaries and kernel modules, and their kernels the same
+#             sandbox and flash features, so the vm and flash checks test
+#             what gets deployed
+#   flash     the router image's root filesystem booted from a simulated
+#             copy of the router's flash: after a TFTP install, across a
+#             reboot, and through a real sysupgrade that keeps the settings
+{ pkgs, lib, uci, settings, routerConfig, release, hardware, images, dropbearOptions, apps, mcpLaptop, revision }:
 
 let
   # Everything the tests compare against, derived from the same Nix values
@@ -40,6 +44,8 @@ let
     inherit (release.router) maxImageBytes;
     # What /etc/build-info holds.
     inherit revision;
+    # What the real router showed (nix/hardware.nix).
+    inherit hardware;
   };
 
   configFile = name: config:
@@ -68,6 +74,7 @@ in
       # The configuration the router image's packages were built with.
       buildConfig = "${images.router.platform}/nix-build-info/.config";
       kernelConfig = "${images.router.platform}/nix-build-info/kernel.config";
+      kernelSymbols = "${images.router.platform}/nix-build-info/System.map";
       unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
       readelf = "${pkgs.binutils-unwrapped}/bin/readelf";
     };
@@ -99,13 +106,29 @@ in
     };
   };
 
+  flash = runTest "flash" {
+    script = "${../tests}/flash/flash_test.py";
+    config = {
+      image = images.router;
+      # The QEMU machine's kernel, built with the flash simulation.
+      qemuImage = images.qemu;
+      qemu = "${pkgs.qemu}/bin/qemu-system-mipsel";
+    };
+  };
+
   parity = runTest "parity" {
     script = "${../tests}/parity/parity_check.py";
     config = {
       router = images.router;
       qemu = images.qemu;
+      routerBuildConfig = "${images.router.platform}/nix-build-info/.config";
+      qemuBuildConfig = "${images.qemu.platform}/nix-build-info/.config";
       routerKernelConfig = "${images.router.platform}/nix-build-info/kernel.config";
       qemuKernelConfig = "${images.qemu.platform}/nix-build-info/kernel.config";
+      # Kernel module packages only the QEMU image may have: its test
+      # tooling and the drivers of its emulated hardware (simulated radios,
+      # malta's network card).
+      qemuOnlyKmods = images.qemu.platform.testPackages ++ [ "kmod-mac80211-hwsim" "kmod-pcnet32" ];
       unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
     };
   };

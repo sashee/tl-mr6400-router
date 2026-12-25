@@ -1,5 +1,6 @@
 """The router image and the QEMU image of the VM tests contain the same
-packages, built the same way, and their kernels the same sandbox features.
+packages, built the same way, and their kernels the same sandbox and flash
+features.
 
 Both are built from the same OpenWrt commit with the same toolchain and
 package options (nix/source-build.nix), so every package both images contain
@@ -102,9 +103,27 @@ def test_added_programs_are_identical():
     assert not differing, f"added programs missing or different: {differing}"
 
 
-# Kernel options that decide how the services' sandboxes work.
+# Kernel options that decide how the services' sandboxes work (vm test).
 SANDBOX_KERNEL_OPTIONS = ["NAMESPACES", "UTS_NS", "IPC_NS", "PID_NS", "USER_NS", "NET_NS",
                           "SECCOMP", "SECCOMP_FILTER"]
+# Kernel options of the flash code the flash test runs on the QEMU kernel
+# in place of the router's: partitions and their splitting, the root
+# device, and the file systems of the root and the settings.
+FLASH_KERNEL_OPTIONS = [
+    "MTD", "MTD_BLOCK", "MTD_CMDLINE_PARTS", "MTD_SPLIT_SUPPORT", "MTD_SPLIT_TPLINK_FW",
+    "MTD_SPLIT_SQUASHFS_ROOT", "MTD_ROOTFS_ROOT_DEV",
+    "SQUASHFS", "SQUASHFS_XZ", "SQUASHFS_FILE_CACHE", "SQUASHFS_FILE_DIRECT",
+    "SQUASHFS_CHOICE_DECOMP_BY_MOUNT", "SQUASHFS_COMPILE_DECOMP_SINGLE",
+    "SQUASHFS_COMPILE_DECOMP_MULTI", "SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU",
+    "SQUASHFS_DECOMP_SINGLE", "SQUASHFS_DECOMP_MULTI", "SQUASHFS_DECOMP_MULTI_PERCPU",
+    "SQUASHFS_XATTR", "SQUASHFS_EMBEDDED", "SQUASHFS_FRAGMENT_CACHE_SIZE",
+    "SQUASHFS_4K_DEVBLK_SIZE",
+    "JFFS2_FS", "JFFS2_FS_DEBUG", "JFFS2_FS_WRITEBUFFER", "JFFS2_SUMMARY", "JFFS2_FS_XATTR",
+    "JFFS2_COMPRESSION_OPTIONS", "JFFS2_ZLIB", "JFFS2_LZMA", "JFFS2_LZO", "JFFS2_RTIME",
+    "JFFS2_RUBIN", "JFFS2_CMODE_NONE", "JFFS2_CMODE_PRIORITY", "JFFS2_CMODE_SIZE",
+    "JFFS2_CMODE_FAVOURLZO",
+    "OVERLAY_FS", "TMPFS",
+]
 
 
 def kernel_options(path, names):
@@ -114,11 +133,64 @@ def kernel_options(path, names):
     return {name: values.get(f"CONFIG_{name}", "n") for name in names}
 
 
+def differing_kernel_options(names):
+    router = kernel_options(CONFIG["routerKernelConfig"], names)
+    qemu = kernel_options(CONFIG["qemuKernelConfig"], names)
+    return {name: (router[name], qemu[name]) for name in names if router[name] != qemu[name]}
+
+
 def test_kernels_have_the_same_sandbox_features():
-    router = kernel_options(CONFIG["routerKernelConfig"], SANDBOX_KERNEL_OPTIONS)
-    qemu = kernel_options(CONFIG["qemuKernelConfig"], SANDBOX_KERNEL_OPTIONS)
-    differing = {name: (router[name], qemu[name]) for name in router if router[name] != qemu[name]}
+    differing = differing_kernel_options(SANDBOX_KERNEL_OPTIONS)
     assert not differing, f"kernel options differ (router, QEMU): {differing}"
+
+
+def test_kernels_have_the_same_flash_features():
+    differing = differing_kernel_options(FLASH_KERNEL_OPTIONS)
+    assert not differing, f"kernel options differ (router, QEMU): {differing}"
+
+
+# OpenWrt kernel options that may differ: selected by packages only one of
+# the machines has (the router's Wi-Fi driver, mt76, selects page pools).
+KERNEL_OPTIONS_SELECTED_BY_PACKAGES = ["KERNEL_PAGE_POOL", "KERNEL_PAGE_POOL_STATS"]
+
+
+def openwrt_kernel_options(path):
+    """{name: value} of OpenWrt's kernel options (CONFIG_KERNEL_*, which
+    override the kernel's configuration) in a build configuration."""
+    values = {}
+    for line in pathlib.Path(path).read_text().splitlines():
+        if line.startswith("CONFIG_KERNEL_"):
+            name, value = line[len("CONFIG_"):].split("=", 1)
+            values[name] = value
+        elif line.startswith("# CONFIG_KERNEL_") and line.endswith(" is not set"):
+            values[line[len("# CONFIG_"):-len(" is not set")]] = "n"
+    return values
+
+
+def test_openwrt_kernel_options_are_the_same():
+    """OpenWrt's kernel options are the same on both machines; many default
+    differently on small-flash targets like the router (namespaces,
+    cgroups, file system features), and the VM tests must not pass on a
+    kernel feature the router lacks."""
+    router = openwrt_kernel_options(CONFIG["routerBuildConfig"])
+    qemu = openwrt_kernel_options(CONFIG["qemuBuildConfig"])
+    differing = {name: (router.get(name, "n"), qemu.get(name, "n"))
+                 for name in sorted(router.keys() | qemu.keys())
+                 if router.get(name, "n") != qemu.get(name, "n")
+                 and name not in KERNEL_OPTIONS_SELECTED_BY_PACKAGES}
+    assert not differing, f"OpenWrt kernel options differ (router, QEMU): {differing}"
+
+
+def test_router_has_the_kernel_modules_the_vm_test_loads():
+    """Every kernel module package of the QEMU image, except its test
+    tooling and emulated hardware, is in the router image too: otherwise
+    the vm test could pass on a module the router lacks (a firewall
+    match, a network feature)."""
+    router = parse_manifest(only(CONFIG["router"], "*.manifest").read_text())
+    qemu = parse_manifest(only(CONFIG["qemu"], "*.manifest").read_text())
+    missing = sorted(p for p in qemu.keys() - router.keys()
+                     if p.startswith("kmod-") and p not in CONFIG["qemuOnlyKmods"])
+    assert not missing, f"kernel module packages only in the QEMU image: {missing}"
 
 
 def test_shared_packages_have_the_same_versions():
@@ -147,6 +219,9 @@ if __name__ == "__main__":
         test_exercised_programs_are_in_both_images,
         test_added_programs_are_identical,
         test_kernels_have_the_same_sandbox_features,
+        test_kernels_have_the_same_flash_features,
+        test_openwrt_kernel_options_are_the_same,
+        test_router_has_the_kernel_modules_the_vm_test_loads,
         test_shared_packages_have_the_same_versions,
         test_shared_packages_have_identical_files,
     ])

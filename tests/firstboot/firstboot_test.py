@@ -1,11 +1,12 @@
 """Emulated first boot of the real router image.
 
 The root filesystem of the TL-MR6400 image is unpacked and OpenWrt's own
-first boot steps run in it under proot + qemu-mipsel: board detection for
-tplink,tl-mr6400-v5, config_generate and all uci-defaults scripts. The
-resulting configuration is compared with the spec. A second scenario does the
-same after restoring a configuration backup created by the image's own
-`sysupgrade -b`, which is what a configuration-keeping upgrade does.
+first boot steps run in it under proot + qemu-mipsel: board detection from
+the device tree appended to the image's kernel (as /proc/device-tree),
+config_generate and all uci-defaults scripts. The resulting configuration
+is compared with the spec. A second scenario does the same after restoring
+a configuration backup created by the image's own `sysupgrade -b`, which is
+what a configuration-keeping upgrade does.
 
 Only `wifi config` is replaced: it needs the radio hardware, so the section
 it would generate for the MT7628 radio is written directly.
@@ -30,6 +31,7 @@ from harness import (  # noqa: E402
     run_tests,
     sections_of_type,
 )
+import firmware  # noqa: E402
 from rootfs import extract_rootfs  # noqa: E402
 
 CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -37,6 +39,13 @@ EXPECT = CONFIG["expectations"]
 BOARD = EXPECT["boards"]["tl-mr6400-v5"]
 IMAGE = next(pathlib.Path(CONFIG["image"]).glob("*-squashfs-sysupgrade.bin"))
 WORK = pathlib.Path(tempfile.mkdtemp())
+
+# The properties of the image's device tree that board detection reads
+# (/proc/device-tree/compatible and model), as the kernel shows them.
+DEVICE_TREE = WORK / "device-tree"
+DEVICE_TREE.mkdir()
+for prop in ["compatible", "model"]:
+    (DEVICE_TREE / prop).write_bytes(firmware.kernel(IMAGE.read_bytes()).device_tree.props[prop])
 
 # What `wifi config` generates for the MT7628 radio (lib/wifi/mac80211.uc).
 WIRELESS_DEFAULTS = """\
@@ -63,9 +72,13 @@ config wifi-iface 'default_radio0'
 # of base-files, using the image's own scripts wherever possible.
 FIRST_BOOT = """\
 set -e
-mkdir -p /tmp/sysinfo /tmp/.uci /var/lock /var/run /var/state /tmp/resolv.conf.d
-echo 'tplink,tl-mr6400-v5' > /tmp/sysinfo/board_name
-echo 'TP-Link TL-MR6400 v5' > /tmp/sysinfo/model
+mkdir -p /tmp/.uci /var/lock /var/run /var/state /tmp/resolv.conf.d
+
+# lib/preinit/02_sysinfo: board name and model from the device tree
+if [ ! -e /tmp/sysinfo/board_name ]; then
+  eval "$(sed -n '/^do_sysinfo_generic() {/,/^}/p' /lib/preinit/02_sysinfo)"
+  do_sysinfo_generic
+fi
 
 # lib/preinit/80_mount_root: restore a kept configuration
 if [ -f /sysupgrade.tgz ]; then
@@ -101,7 +114,7 @@ def sh(root, script, stdin=None):
     result = subprocess.run(
         [
             CONFIG["proot"], "-q", CONFIG["qemu"], "-r", str(root), "-w", "/",
-            "-b", "/nix", "-b", "/proc", "-b", "/dev",
+            "-b", "/nix", "-b", "/proc", "-b", "/dev", "-b", f"{DEVICE_TREE}:/proc/device-tree",
             "/bin/sh", "-c", "export PATH=/usr/sbin:/usr/bin:/sbin:/bin; " + script,
         ],
         input=stdin, capture_output=True, text=True, check=False,
@@ -187,6 +200,16 @@ def test_first_boot_succeeds():
     first_boot(FIRST["root"])
 
 
+def test_board_detection_finds_the_router():
+    """The board name and model the image's own detection reads from its
+    kernel's device tree: what board-specific defaults and the upgrade
+    check go by."""
+    sysinfo = FIRST["root"] / "tmp/sysinfo"
+    hardware = EXPECT["hardware"]["board"]
+    assert_equal((sysinfo / "board_name").read_text().strip(), hardware["compatible"], "board name")
+    assert_equal((sysinfo / "model").read_text().strip(), hardware["model"], "model")
+
+
 def test_first_boot_system():
     check_system(FIRST["root"])
 
@@ -229,9 +252,10 @@ def test_router_accepts_the_image_for_upgrade():
         sh(root, "sysupgrade -T /tmp/upgrade.bin")
         # Control: the same check refuses the image on another board.
         verdict = sh(root, """
+            board=$(cat /tmp/sysinfo/board_name)
             echo tplink,tl-mr6400-v4 > /tmp/sysinfo/board_name
             if sysupgrade -T /tmp/upgrade.bin >/dev/null 2>&1; then echo accepted; else echo refused; fi
-            echo tplink,tl-mr6400-v5 > /tmp/sysinfo/board_name
+            echo "$board" > /tmp/sysinfo/board_name
         """)
         assert_equal(verdict.strip(), "refused", "sysupgrade -T on another board")
     finally:
@@ -322,6 +346,7 @@ def test_upgrade_records_the_new_image_commit():
 if __name__ == "__main__":
     run_tests([
         test_first_boot_succeeds,
+        test_board_detection_finds_the_router,
         test_first_boot_system,
         test_first_boot_network_and_lte,
         test_first_boot_firewall,
