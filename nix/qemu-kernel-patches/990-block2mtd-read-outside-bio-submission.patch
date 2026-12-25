@@ -1,0 +1,63 @@
+From: OpenWrt for the TL-MR6400 flash test
+Subject: [PATCH] mtd: block2mtd: read the backing device outside bio submission
+
+mtdblock handles its requests while the bio is being submitted
+(blk-mq issue directly). A page block2mtd then reads from its backing
+block device is a nested bio, which the block layer defers until the
+outer submission returns: the outer one waits for the page, so mounting
+a file system from mtdblock on block2mtd hangs on the first uncached
+page. Read such pages in a worker.
+
+Only for the QEMU machine of the flash test, where block2mtd stands in
+for the router's flash chip.
+---
+--- a/drivers/mtd/devices/block2mtd.c
++++ b/drivers/mtd/devices/block2mtd.c
+@@ -30,6 +30,8 @@
+ #include <linux/mount.h>
+ #include <linux/slab.h>
+ #include <linux/major.h>
++#include <linux/sched.h>
++#include <linux/workqueue.h>
+ 
+ /* Maximum number of comma-separated items in the 'block2mtd=' parameter */
+ #define BLOCK2MTD_PARAM_MAX_COUNT 3
+@@ -47,9 +49,37 @@
+ static LIST_HEAD(blkmtd_device_list);
+ 
+ 
++struct block2mtd_read {
++	struct work_struct work;
++	struct address_space *mapping;
++	pgoff_t index;
++	struct page *page;
++};
++
++static void block2mtd_read_work(struct work_struct *work)
++{
++	struct block2mtd_read *read = container_of(work, struct block2mtd_read, work);
++
++	read->page = read_mapping_page(read->mapping, read->index, NULL);
++}
++
++/*
++ * Called while a bio is being submitted (mtdblock handles its requests in
++ * the submitter's context), a read of the backing device would be queued
++ * behind that bio and never complete: read in a worker instead.
++ */
+ static struct page *page_read(struct address_space *mapping, pgoff_t index)
+ {
+-	return read_mapping_page(mapping, index, NULL);
++	struct block2mtd_read read = { .mapping = mapping, .index = index };
++
++	if (!current->bio_list)
++		return read_mapping_page(mapping, index, NULL);
++
++	INIT_WORK_ONSTACK(&read.work, block2mtd_read_work);
++	queue_work(system_unbound_wq, &read.work);
++	flush_work(&read.work);
++	destroy_work_on_stack(&read.work);
++	return read.page;
+ }
+ 
+ /* erase a specified part of the device */

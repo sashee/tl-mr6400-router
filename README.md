@@ -36,8 +36,9 @@ Both `nix run` commands take an optional SSH target, default
 | `mcp-register` | mcp-register for the router | the dotfiles commit changes (also needs the toolchain) | ~1 min |
 
   The QEMU machine of the VM tests (`malta`) has the router's CPU, so it
-  shares the toolchain, and is built with the router's package options, so
-  that the VM tests run the router's binaries (the `parity` check). Times are
+  shares the toolchain, and is built with the router's package and OpenWrt
+  kernel options, so that the VM tests run the router's binaries on a
+  kernel with the router's features (the `parity` check). Times are
   from a 12-core machine.
 - **Source tarballs**: which ones a layer needs, and their hashes, come from
   the OpenWrt source itself. Its `make download` runs with a stand-in for the
@@ -106,10 +107,11 @@ So:
 
 | Check | What it does |
 |---|---|
-| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image, the kernel's sandbox features and ujail, and `/etc/build-info` holding the commit. |
-| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps for `tplink,tl-mr6400-v5` under `proot` + `qemu-mipsel`: board detection, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b` (and shows the new image's `/etc/build-info`, not the old system's). |
+| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image, the kernel's sandbox features and ujail, and `/etc/build-info` holding the commit. Against what the real router showed (`nix/hardware.nix`, see [below](#checks-against-the-real-router)): what its bootloader reads and starts, the device tree, flash partitions, drivers, kernel features, modules and firmware files, failsafe mode, the settings partition and the upgrade metadata. |
+| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps under `proot` + `qemu-mipsel`: board detection from the device tree of the image's kernel, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b` (and shows the new image's `/etc/build-info`, not the old system's). |
 | `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests `/etc/build-info`, SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), the service sandboxes (every service OpenWrt defines a sandbox for runs in it with the user, capabilities, no-privilege-gain flag and namespaces of its definition; hostapd, ntpd and dnsmasq among them), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
-| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, the Wi-Fi password helper), and the kernels must agree on the options the sandboxes depend on (namespaces, seccomp), so that the `vm` check tests what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
+| `flash` | Boots the **real router image** from a simulated copy of the router's flash: the QEMU machine's kernel (the router's cannot run in QEMU) with the router's flash code, on a disk that is a flash device partitioned like the router's. The router image's own root filesystem, preinit, settings partition and sysupgrade run on it: the first boot after a TFTP install (partitions as on the router, root filesystem from the flash, the settings file system created), the Wi-Fi password across a reboot, a real `sysupgrade` as `nix run .#deploy` runs it (the kept settings are restored, the rest replaced, the SSH host keys kept), and afterwards the bootloader, its settings and the calibration data are untouched while the firmware partition holds the image. |
+| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, the Wi-Fi password helper); the router has every kernel module package of the QEMU image except its test tooling; OpenWrt's kernel options (many of which default differently on small-flash targets like the router) are the same; and the kernels must agree on the options the sandboxes and the flash code depend on (namespaces, seccomp; flash partitions, squashfs, JFFS2, overlay), so that the `vm` and `flash` checks test what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
 
 To run a test outside the sandbox (e.g. while debugging):
 
@@ -117,19 +119,47 @@ To run a test outside the sandbox (e.g. while debugging):
 python3 tests/vm/router_test.py $(nix build --print-out-paths .#checks.x86_64-linux.vm.config)
 ```
 
+### Checks against the real router
+
+`nix/hardware.nix` holds what the router showed (read over SSH on
+2026-12-25): its flash partitions, the bootloader's TFTP recovery command,
+how the bootloader starts the kernel (from a disassembly of the boot
+partition), the kernel command line, the devices its drivers bound to, the
+kernel modules and firmware files in use. The `image` check compares a new
+image with it, so that an OpenWrt update that would not boot or would lose
+a function on the router fails in CI:
+
+- **Bootloader**: it reads only the load address, entry point and kernel
+  length from the TP-Link header, all little-endian, although the length is
+  stored big-endian: the byte-swapped length must cover the LZMA stream
+  (otherwise the router resets in a loop until TFTP recovery). It also needs
+  the stream's size in its LZMA header and lc + lp of at most 6, and the
+  uncompressed kernel must end below its stack. From the entry point, the
+  kernel must reach its entry code and find the appended device tree.
+- **Kernel**: the device tree names the router's board, has its flash
+  partitions (an upgrade writes the firmware partition; a different table
+  would overwrite the bootloader or the calibration data) and enables the
+  devices whose drivers are built in or loaded at boot; the reset button
+  that enters failsafe mode loads in preinit; the module files are for this
+  kernel.
+
+If a new OpenWrt release changes one of these on purpose (a renamed module,
+a moved driver), check on the router what replaced it before updating
+`nix/hardware.nix`.
+
 ### What the tests cannot cover
 
 These need the real router; see the checklist in
 [docs/install.md](docs/install.md#after-the-first-boot):
 
-- TFTP installation and `sysupgrade` writing the real flash (the images'
-  layout and the upgrade check before it are tested)
+- the router's kernel running: its drivers for the flash chip, switch,
+  radio, USB and LTE modem (their presence and configuration are checked by
+  `image`; the flash test runs the QEMU kernel)
+- the bootloader itself (what it reads from the image is checked by
+  `image`)
 - the LTE modem and the carrier: QMI is only checked as configuration (the
   VM uses an Ethernet stand-in with DHCP)
-- the MT7628 switch (which jack is which port), the real radio, LEDs,
-  buttons
-- other kernel differences between the router and QEMU (the options the
-  sandboxes depend on are compared by `parity`)
+- which jack is which switch port, the real radio, LEDs, buttons
 
 ## CI
 
@@ -163,10 +193,12 @@ lifts the restriction (`.github/actions/nix`), and on an Ubuntu machine
 flake.nix
 .github/                       CI: workflows, shared Nix setup, release bumps
 nix/release.nix                the machines OpenWrt is built for
+nix/hardware.nix               what the real router showed, for the tests
 nix/settings.nix               router settings from the spec
 nix/router-config.nix          settings -> uci-defaults script and files overlay
 nix/uci.nix                    UCI rendering helpers
 nix/source-build.nix           OpenWrt from source: toolchain, platforms, images
+nix/qemu-kernel-patches/       kernel patches for the QEMU machine of the flash test
 nix/source-build-host-deps.py  sources the build needs that `make download` skips
 nix/source-build-record-download.py  stand-in downloader that records requests
 nix/images.nix                 router image and QEMU test image: packages, files

@@ -76,7 +76,8 @@ once on the real router:
 
 - [ ] `ssh -v root@192.168.1.1 true` shows `kex: algorithm: mlkem768x25519-sha256`
 - [ ] each of the four Ethernet jacks gives a DHCP lease in `192.168.1.x`
-- [ ] LTE connects: `ifstatus wan` shows an address; `logread | grep -i qmi`
+- [ ] LTE connects: `ifstatus wan_4` (the connection's IPv4 interface) shows
+      an address; `logread | grep -i qmi`
 - [ ] the internet works from a LAN client
 - [ ] `cat /tmp/resolv.conf.d/resolv.conf.auto` lists the carrier's DNS servers
 - [ ] Wi-Fi: after setting the password, a client connects with WPA3 and an
@@ -85,6 +86,11 @@ once on the real router:
       `ps w | grep ujail` lists hostapd, ntpd and dnsmasq,
       and `logread | grep -i jail` shows no errors
 - [ ] `nix run .#deploy` upgrades and the Wi-Fi password survives
+- [ ] after an upgrade, the bootloader, its settings and the calibration data
+      are unchanged: `md5sum /dev/mtd0 /dev/mtd5 /dev/mtd6` shows
+      `019be127db504612dc550e0b9b74477f` (boot),
+      `ecb99e6ffea7be1e5419350f725da86b` (config) and
+      `314fb8150cbb9692e1b6ef05097b5aaf` (factory), as read on 2026-12-25
 
 ## Going back to the stock firmware
 
