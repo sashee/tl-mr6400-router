@@ -7,7 +7,7 @@
     * ppp and ppp-mod-pppoe
         * no PPP
     * uclient-fetch, ca-bundle, libustream-mbedtls
-        * no outgoing HTTPS connections
+        * no outgoing connections, except for `dnsmasq` and the [control script](#control-script)
     * wpa_supplicant
         * router never connects to wifi
 * ssh login works with:
@@ -30,10 +30,11 @@
 * timezone is UTC
 * carrier DNS
 * `/etc/build-info` contains this repo's commit hash that was used to build the image
+* built-in NTP is disabled
 
 ## Hardening
 
-* `hostapd`, `ntpd`, `dnsmasq` use the OpenWrt provided sandboxes
+* `hostapd`, `dnsmasq` use the OpenWrt provided sandboxes
 
 ## Firewall
 
@@ -66,3 +67,7 @@
     * stays PIE executable
     * keeps its error messages
     * panic can abort immediately
+
+## Control script
+
+* [control script](./control-script.md)
