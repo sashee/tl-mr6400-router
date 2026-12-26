@@ -149,3 +149,13 @@ jobs:
         # run, so an untested combination never lands. The next night's run
         # tries again from the new head.
         run: git push origin "${COMMIT}:refs/heads/${BRANCH}"
+
+  publish:
+    # Releases the image the checks above built from the commit just pushed.
+    # Skipped with the push: nothing new landed.
+    needs: [lock, commit]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      commit: ${{ needs.lock.outputs.commit }}

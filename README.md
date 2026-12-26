@@ -199,7 +199,14 @@ GitHub Actions (`.github/`):
   branch moved.
 - `checks.yml` (reusable): lists the flake's checks and runs each on its own
   runner. Nothing is cached between runs or runners, so every one of them
-  builds OpenWrt from source.
+  builds OpenWrt from source. The `image` check's runner also uploads the
+  router image it built (artifact `router-image`).
+- `publish.yml` (reusable): releases that image as `build-<commit>` once the
+  commit is on the default branch. `ci.yml` calls it for your own pushes to
+  the default branch and manual runs on it (and for automerge's commit), and
+  `update-flake.yml` for the commit it pushed. It skips a commit that already
+  has a release, runs one at a time, and refuses an image whose
+  `/etc/build-info` names another commit. Releases are never deleted.
 - `update-flake.yml`: nightly, moves nixpkgs to the newest stable NixOS
   release and OpenWrt to the newest release branch whose YY.MM.0 is out (or
   each to the newest commit of its current one, see

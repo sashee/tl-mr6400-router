@@ -7,6 +7,9 @@ name: Checks
 # Nothing is cached between runs or legs: each leg builds what its check
 # needs, including OpenWrt from source (toolchain, platforms, images), from
 # the pinned downloads.
+#
+# The image check's leg also uploads the router image as the artifact
+# `router-image`, for publish.yml to release.
 on:
   workflow_call:
     inputs:
@@ -95,3 +98,26 @@ jobs:
           SYSTEM: ${{ matrix.system }}
           CHECK: ${{ matrix.check }}
         run: nix build -L --no-link ".#checks.$SYSTEM.$CHECK"
+
+      # The image check's runner hands the router image it built and checked
+      # to publish.yml, which releases exactly these bytes. Naming the check
+      # here is the one exception to the list coming from the flake: renamed,
+      # the upload stops and publishing fails for want of the artifact.
+      - name: Find the router image
+        id: image
+        if: matrix.check == 'image'
+        env:
+          SYSTEM: ${{ matrix.system }}
+        # The check depends on the image, so this builds nothing.
+        run: |
+          path=$(nix build --no-link --print-out-paths ".#packages.$SYSTEM.image")
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the router image
+        if: matrix.check == 'image'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: router-image
+          path: ${{ steps.image.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7

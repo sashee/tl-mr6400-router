@@ -117,3 +117,30 @@ jobs:
             exit 0
           fi
           exit 1
+
+  publish:
+    # Your own pushes to the default branch (merges outside automerge) and
+    # manual runs on it. Pushes made with GITHUB_TOKEN (automerge, the flake
+    # update) start no push run; those flows publish themselves.
+    needs: [checks]
+    if: >
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      commit: ${{ github.sha }}
+
+  publish-automerged:
+    # The commit automerge put on the default branch: its `commit` output,
+    # empty when it merged nothing. The image is the PR's, so this only
+    # passes publish.yml's build-info check once automerge lands the tested
+    # commit itself (fast-forward) and the checks build that commit.
+    needs: [automerge]
+    if: needs.automerge.outputs.commit != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      commit: ${{ needs.automerge.outputs.commit }}
