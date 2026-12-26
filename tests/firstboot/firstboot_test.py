@@ -141,13 +141,16 @@ def first_boot(root):
 # --- shared assertions -----------------------------------------------------
 
 def check_system(root):
-    system = sections_of_type(export(root, "system"), "system")
+    sections = export(root, "system")
+    system = sections_of_type(sections, "system")
     assert_equal(len(system), 1, "number of system sections")
     assert_options(system[0], {
         "hostname": EXPECT["hostname"],
         "timezone": EXPECT["timezone"],
         "zonename": EXPECT["timezone"],
     }, "system")
+    # The built-in NTP is off: the control program synchronizes the clock.
+    assert_equal(named_section(sections, "ntp"), EXPECT["ntp"], "system.ntp")
 
 
 def check_network(root):
@@ -287,6 +290,15 @@ echo 0000000000000000000000000000000000000000 > /etc/build-info
 """
 
 
+def test_control_program_starts_on_the_router():
+    """The control program's loader and libraries are the image's: it starts, and its
+    messages are there."""
+    usage = sh(FIRST["root"], "router-control --help")
+    assert usage.startswith("usage: router-control"), usage
+    refused = sh(FIRST["root"], "router-control --dry-run 2>&1; echo \"exit $?\"")
+    assert "--dry-run and --set need --once" in refused and refused.endswith("exit 1\n"), refused
+
+
 def test_wifi_password_helper_enables_access_point():
     root = FIRST["root"]
     # `wifi reload` needs the running system; stub it out.
@@ -354,6 +366,7 @@ if __name__ == "__main__":
         test_first_boot_wifi_is_off_without_password,
         test_second_boot_keeps_configuration,
         test_router_accepts_the_image_for_upgrade,
+        test_control_program_starts_on_the_router,
         test_wifi_password_helper_enables_access_point,
         test_wifi_password_helper_rejects_short_password,
         test_upgrade_keeping_settings_succeeds,

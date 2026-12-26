@@ -37,12 +37,18 @@
       uci = import ./nix/uci.nix { inherit lib; };
       routerConfig = import ./nix/router-config.nix { inherit pkgs lib uci settings; };
       sourceBuild = import ./nix/source-build.nix { inherit pkgs lib release openwrt; };
-      mcpRegister = import ./nix/mcp-register.nix {
-        inherit pkgs lib dotfiles;
+      rustRouter = import ./nix/rust-router.nix {
+        inherit pkgs lib;
         inherit (sourceBuild) toolchain;
       };
+      mcpRegister = import ./nix/mcp-register.nix { inherit pkgs lib dotfiles rustRouter; };
+      routerControl = import ./nix/router-control.nix {
+        inherit pkgs lib settings rustRouter;
+        # The earliest time the control program believes: nixpkgs' last commit.
+        floor = nixpkgs.lastModified;
+      };
       images = import ./nix/images.nix {
-        inherit pkgs settings routerConfig sourceBuild revision;
+        inherit pkgs settings routerConfig sourceBuild revision routerControl;
         mcpRegister = mcpRegister.binary;
       };
       apps = import ./nix/apps.nix {
@@ -50,7 +56,7 @@
         image = images.router;
       };
       tests = import ./nix/tests.nix {
-        inherit pkgs lib uci settings routerConfig release hardware images apps revision;
+        inherit pkgs lib uci settings routerConfig release hardware images apps revision routerControl;
         inherit (sourceBuild) dropbearOptions;
         mcpLaptop = mcpRegister.laptop;
       };
@@ -65,6 +71,7 @@
         openwrt-platform-router = sourceBuild.platforms.router;
         openwrt-platform-qemu = sourceBuild.platforms.qemu;
         mcp-register = mcpRegister.binary;
+        router-control = routerControl.binary;
       };
 
       apps.${system} = apps;

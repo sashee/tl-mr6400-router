@@ -4,7 +4,7 @@
 # configuration script, package removals and mcp-register binary. The QEMU
 # image differs where the hardware differs (board network layout) and adds a
 # test SSH key and the test tooling.
-{ pkgs, settings, routerConfig, sourceBuild, mcpRegister, revision }:
+{ pkgs, settings, routerConfig, sourceBuild, mcpRegister, routerControl, revision }:
 
 let
   removals = map (p: "-${p}");
@@ -29,12 +29,14 @@ let
   # keeping the old one.
   buildInfo = pkgs.writeText "build-info" "${revision}\n";
 
-  # The files overlay: the configuration, mcp-register on the PATH and the
-  # build's commit.
+  # The files overlay: the configuration, mcp-register on the PATH, the control
+  # program and its service, and the build's commit.
   files = args: pkgs.runCommand "openwrt-files-${args.board}" { } ''
     cp -r ${routerConfig.files args} $out
     chmod -R u+w $out
     install -Dm0755 ${mcpRegister}/bin/mcp-register $out/usr/bin/mcp-register
+    cp -r ${routerControl.files}/. $out/
+    chmod -R u+w $out
     install -Dm0644 ${buildInfo} $out/etc/build-info
   '';
 in
