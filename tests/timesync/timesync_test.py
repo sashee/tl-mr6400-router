@@ -25,6 +25,7 @@ import gzip
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -356,10 +357,20 @@ def test_an_nts_redirect_is_followed():
     assert any(q["name"] == REDIRECT and q["provider"] == "dns10.quad9.net" for q in queries(mark))
 
 
+def ntp_offset(output, server):
+    """The offset `once` printed for the NTS server `server` (a key of SERVERS), in seconds."""
+    match = re.search(rf"NTP {re.escape(v4(SERVERS[server]))}:123: offset ([+-]\d+\.\d+) s", output)
+    assert match, output
+    return float(match.group(1))
+
+
 def test_offsets_that_disagree_fail_the_run():
     before = router_clock()
     output = failing({"nts": {"nts.netnod.se": "skewed"}}, "the offsets do not agree within 10.000 s")
-    assert "offset +29." in output or "offset +30." in output, output
+    # The router's clock is itself off by a second or so, which every offset includes: only the
+    # difference to the good server's is the skewed server's 30 s.
+    skew = ntp_offset(output, "skewed") - ntp_offset(output, "good")
+    assert 28 < skew < 32, f"skew {skew:+.3f} s ({output})"
     assert abs(router_clock() - before) < 60
 
 
