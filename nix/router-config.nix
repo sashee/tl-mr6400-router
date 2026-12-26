@@ -79,6 +79,16 @@ let
     }
   ];
 
+  # The built-in NTP client and server (sysntpd), without servers and off.
+  ntp = {
+    type = "timeserver";
+    name = "ntp";
+    options = {
+      enabled = false;
+      enable_server = false;
+    };
+  };
+
   icmpv6Common = [
     "echo-request"
     "echo-reply"
@@ -221,6 +231,8 @@ let
       inherit (settings) hostname timezone;
       zonename = settings.timezone;
     }
+    ++ [ "# The control program synchronizes the clock; the built-in NTP is off." ]
+    ++ uci.replaceSection "system" ntp
     ++ [
       "uci commit system"
       ""
@@ -304,7 +316,7 @@ let
   scriptPath = "/etc/uci-defaults/99-router-config";
 in
 {
-  inherit boards firewall dropbear scriptPath;
+  inherit boards firewall dropbear ntp scriptPath;
 
   # Files overlay for the image.
   # board: one of the attribute names of `boards`.

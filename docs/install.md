@@ -83,8 +83,11 @@ once on the real router:
 - [ ] Wi-Fi: after setting the password, a client connects with WPA3 and an
       older one with WPA2; `iw reg get` shows `country HU`
 - [ ] the services run in their sandboxes on the router's own kernel:
-      `ps w | grep ujail` lists hostapd, ntpd and dnsmasq,
+      `ps w | grep ujail` lists hostapd and dnsmasq,
       and `logread | grep -i jail` shows no errors
+- [ ] the clock is synchronized: `logread -e router-control` shows
+      `stepped the clock by` (a minute after a failure, it tries again), and
+      `date` is right; `router-control --once --dry-run` succeeds
 - [ ] `nix run .#deploy` upgrades and the Wi-Fi password survives
 - [ ] after an upgrade, the bootloader, its settings and the calibration data
       are unchanged: `md5sum /dev/mtd0 /dev/mtd5 /dev/mtd6` shows

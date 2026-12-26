@@ -13,7 +13,11 @@
 #   flash     the router image's root filesystem booted from a simulated
 #             copy of the router's flash: after a TFTP install, across a
 #             reboot, and through a real sysupgrade that keeps the settings
-{ pkgs, lib, uci, settings, routerConfig, release, hardware, images, dropbearOptions, apps, mcpLaptop, revision }:
+#   control   the control program's unit tests, on the build machine and on
+#             the router's CPU (emulated)
+#   timesync  the QEMU image's control program against impersonated DoH and
+#             NTS providers (its real, built-in list), in a network namespace
+{ pkgs, lib, uci, settings, routerConfig, release, hardware, images, dropbearOptions, apps, mcpLaptop, revision, routerControl }:
 
 let
   # Everything the tests compare against, derived from the same Nix values
@@ -24,6 +28,7 @@ let
     sshPort = settings.ssh.port;
     inherit (routerConfig) scriptPath;
     firewall = uci.normalizeSections routerConfig.firewall;
+    ntp = builtins.head (uci.normalizeSections [ routerConfig.ntp ]);
     dropbear = uci.normalizeSections routerConfig.dropbear;
     boards = lib.mapAttrs (_: board: { wan = uci.normalizeOptions board.wan; }) routerConfig.boards;
     inherit (settings) forbiddenPackages;
@@ -44,6 +49,9 @@ let
     inherit (release.router) maxImageBytes;
     # What /etc/build-info holds.
     inherit revision;
+    # The control program's providers and earliest believable time.
+    inherit (settings) timeSync;
+    inherit (routerControl) floor;
     # What the real router showed (nix/hardware.nix).
     inherit hardware;
   };
@@ -52,6 +60,13 @@ let
     pkgs.writeText "${name}.json" (builtins.toJSON ({ inherit expectations; } // config));
 
   python = pkgs.python3;
+
+  # The certificates of the providers the timesync test impersonates.
+  timesyncPki = pkgs.runCommand "timesync-test-pki" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    bash ${../tests/timesync/pki.sh} $out \
+      ${lib.escapeShellArg (toString (map (s: s.host) settings.timeSync.doh))} \
+      ${lib.escapeShellArg (toString (map (s: s.host) settings.timeSync.nts))}
+  '';
 
   runTest = name: { script, config, inputs ? [ ] }:
     let file = configFile name config; in
@@ -67,6 +82,12 @@ let
     '';
 in
 {
+  # The control program's unit tests, on the build machine and on the router's CPU.
+  control = pkgs.linkFarm "router-control-tests" {
+    host = routerControl.unitTests;
+    router = routerControl.routerTests;
+  };
+
   image = runTest "image" {
     script = "${../tests}/image/image_check.py";
     config = {
@@ -103,6 +124,26 @@ in
       mcpServer = "${mcpLaptop.hostToolsMcp}/bin/host-tools-mcp";
       mcpBroker = "${mcpLaptop.hostToolsMcp}/bin/host-tools-mcp-broker";
       sshMcp = "${mcpLaptop.sshMcp}/bin/ssh-mcp";
+    };
+  };
+
+  timesync = runTest "timesync" {
+    script = "${../tests}/timesync/timesync_test.py";
+    inputs = [ pkgs.openssh ];
+    config = {
+      image = images.qemu;
+      qemu = "${pkgs.qemu}/bin/qemu-system-mipsel";
+      testKey = "${images.testKey}/id_ed25519";
+      pki = timesyncPki;
+      python = "${pkgs.python3.withPackages (p: [ p.h2 ])}/bin/python3";
+      dohServer = "${../tests}/timesync/doh_server.py";
+      chronyd = "${pkgs.chrony}/bin/chronyd";
+      chronyc = "${pkgs.chrony}/bin/chronyc";
+      unshare = "${pkgs.util-linux}/bin/unshare";
+      ip = "${pkgs.iproute2}/bin/ip";
+      nft = "${pkgs.nftables}/bin/nft";
+      # The program built for the build machine, for the IPv6 tests.
+      hostControl = "${routerControl.hostBinary}/bin/router-control";
     };
   };
 

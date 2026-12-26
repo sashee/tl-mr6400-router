@@ -32,8 +32,9 @@ Both `nix run` commands take an optional SSH target, default
   |---|---|---|---|
   | `openwrt-toolchain` | host tools, cross toolchain | OpenWrt commit or nixpkgs change | ~30 min |
   | `openwrt-platform-router`, `openwrt-platform-qemu` | per machine: kernel, packages, an ImageBuilder with all of them | package selection or build options change | ~12 min each |
-  | `image`, `qemu-image` | a platform's ImageBuilder run with the package selection and the configuration | the settings, mcp-register or this repository's commit change | ~20 s each |
-| `mcp-register` | mcp-register for the router | the dotfiles commit changes (also needs the toolchain) | ~1 min |
+  | `image`, `qemu-image` | a platform's ImageBuilder run with the package selection and the configuration | the settings, mcp-register, router-control or this repository's commit change | ~20 s each |
+  | `mcp-register` | mcp-register for the router | the dotfiles commit changes (also needs the toolchain) | ~1 min |
+  | `router-control` | the control program for the router | `control/`, the providers or nixpkgs change (also needs the toolchain) | ~2 min |
 
   The QEMU machine of the VM tests (`malta`) has the router's CPU, so it
   shares the toolchain, and is built with the router's package and OpenWrt
@@ -50,10 +51,31 @@ Both `nix run` commands take an optional SSH target, default
 - **Service sandboxes**: `procd-ujail` and the kernel's mount, PID, IPC and
   UTS namespaces (off by default on small-flash devices) switch on the
   sandboxes OpenWrt defines: hostapd runs as user `network` with only
-  network capabilities; ntpd as user `ntp` with only
-  clock and port capabilities, in its own filesystem view and PID
-  namespace; dnsmasq in its own filesystem view and PID namespace. User and
-  network namespaces stay off. Cost: about 27 KiB of flash.
+  network capabilities; dnsmasq in its own filesystem view and PID
+  namespace. User and network namespaces stay off. Cost: about 27 KiB of
+  flash.
+- **Control program** (`/usr/sbin/router-control`, source in `control/`,
+  built by `nix/router-control.nix`): a Rust program procd runs at boot and
+  restarts a minute after it exits, without limit. It synchronizes the clock
+  (the built-in NTP client and server are off): right after starting, then an
+  hour after every successful run, a minute after every failed one. A run
+  picks two sets of a DoH server and an NTS server at random from the
+  providers in `nix/settings.nix`, no operator twice; per set it resolves the
+  NTS server through the set's DoH server, does NTS key establishment and one
+  authenticated NTP exchange, and computes the offset. The NTS server's time
+  is believed only if it is not before nixpkgs' last commit and every
+  certificate seen on the way (DoH and NTS-KE) was valid at that time: the
+  handshakes check everything but the time, which the clock being set cannot
+  be trusted for. The two offsets must agree within 10 s, and within 2 hours
+  of a successful run (the clock counts as synchronized) neither may exceed
+  10 s; then the clock is stepped by their median. TLS 1.3 only, X25519MLKEM768
+  preferred (rustls with aws-lc-rs), the trusted CAs built in from nixpkgs'
+  `cacert`, DoH over HTTP/2 (every provider offers it; HTTP/1.1 would cost
+  flash), IPv6 first with Happy Eyeballs (RFC 8305) for TCP and for the NTP
+  requests. Compiled like mcp-register (`nix/rust-router.nix`), also without
+  unwind tables; about 650 KiB of flash. Its log: `logread -e router-control`.
+  To check the providers by hand: `router-control --once --dry-run`. Its other
+  options (`--ca`, `--set`) are for the tests; the service passes none.
 - **mcp-register** (`/usr/bin/mcp-register`), from the newest commit of the
   master branch of [dotfiles](https://github.com/sashee/dotfiles) (flake
   input `dotfiles`, `nix/mcp-register.nix`). Compiled for the router with
@@ -107,17 +129,23 @@ So:
 
 | Check | What it does |
 |---|---|
-| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register being a position-independent executable whose loader and libraries are in the image, the kernel's sandbox features and ujail, and `/etc/build-info` holding the commit. Against what the real router showed (`nix/hardware.nix`, see [below](#checks-against-the-real-router)): what its bootloader reads and starts, the device tree, flash partitions, drivers, kernel features, modules and firmware files, failsafe mode, the settings partition and the upgrade metadata. |
-| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps under `proot` + `qemu-mipsel`: board detection from the device tree of the image's kernel, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b` (and shows the new image's `/etc/build-info`, not the old system's). |
-| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests `/etc/build-info`, SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), the service sandboxes (every service OpenWrt defines a sandbox for runs in it with the user, capabilities, no-privilege-gain flag and namespaces of its definition; hostapd, ntpd and dnsmasq among them), DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
+| `image` | Static checks of the router image: size against the flash limit, the TFTP recovery image (what the bootloader writes is the tested kernel and root filesystem), required and forbidden packages, dropbear's build options and algorithms, installed files, mcp-register and router-control being position-independent executables whose loader and libraries are in the image, router-control's service (no test options, restarted a minute after it exits, started at boot), the kernel's sandbox features and ujail, and `/etc/build-info` holding the commit. Against what the real router showed (`nix/hardware.nix`, see [below](#checks-against-the-real-router)): what its bootloader reads and starts, the device tree, flash partitions, drivers, kernel features, modules and firmware files, failsafe mode, the settings partition and the upgrade metadata. |
+| `firstboot` | Unpacks the **real router image** and runs OpenWrt's own first-boot steps under `proot` + `qemu-mipsel`: board detection from the device tree of the image's kernel, `config_generate`, all uci-defaults. Checks the resulting configuration against the spec (the built-in NTP off among it), that router-control starts and keeps its messages, a second boot, that the image's own `sysupgrade -T` accepts it (what `nix run .#deploy` runs first) and refuses it on another board, the Wi-Fi password helper, and an upgrade that restores a backup made by the image's own `sysupgrade -b` (and shows the new image's `/etc/build-info`, not the old system's). |
+| `vm` | Boots the image for OpenWrt's QEMU target (`malta`: same CPU architecture and userland binaries, different kernel) in QEMU with three network cards, a second VM as LAN client and two simulated Wi-Fi radios. Tests `/etc/build-info`, SSH (ML-KEM and sntrup761 key exchange, Ed25519, no passwords, unknown keys, LAN only), mcp-register (on the PATH, its error messages, and the laptop's workflow: dotfiles' MCP server and broker on the host, `ssh-mcp` into the VM, both ways of registering a command, calls with and without a terminal), the service sandboxes (every service OpenWrt defines a sandbox for runs in it with the user, capabilities, no-privilege-gain flag and namespaces of its definition; hostapd and dnsmasq among them), the built-in NTP off and router-control running, DNS, the firewall from the LTE side (with a control that opening it makes DNS answer), DHCP/DNS/IPv6/NAT for a LAN client, Wi-Fi (off without password, `nix run .#set-wifi-password`, WPA3 and WPA2 clients, wrong password, country HU) and an upgrade that keeps the Wi-Fi password and the SSH host keys and undoes manual changes. |
 | `flash` | Boots the **real router image** from a simulated copy of the router's flash: the QEMU machine's kernel (the router's cannot run in QEMU) with the router's flash code, on a disk that is a flash device partitioned like the router's. The router image's own root filesystem, preinit, settings partition and sysupgrade run on it: the first boot after a TFTP install (partitions as on the router, root filesystem from the flash, the settings file system created), the Wi-Fi password across a reboot, a real `sysupgrade` as `nix run .#deploy` runs it (the kept settings are restored, the rest replaced, the SSH host keys kept), and afterwards the bootloader, its settings and the calibration data are untouched while the firmware partition holds the image. |
-| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, the Wi-Fi password helper); the router has every kernel module package of the QEMU image except its test tooling; OpenWrt's kernel options (many of which default differently on small-flash targets like the router) are the same; and the kernels must agree on the options the sandboxes and the flash code depend on (namespaces, seccomp; flash partitions, squashfs, JFFS2, overlay), so that the `vm` and `flash` checks test what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
+| `control` | router-control's unit tests (`cargo test`), on the build machine and compiled for the router's CPU under `qemu-mipsel` (which found a clock library that misread the 32-bit MIPS clock): DNS, NTS-KE and NTP codecs with their malformed cases, the offset formula, the decision (agreement, the synchronized limit, the median), the choice of sets, the schedule (in virtual time), Happy Eyeballs (ordering, staggered attempts, addresses that arrive later), the deferred certificate checks against generated certificates, TLS (post-quantum key exchange, no second ClientHello for X25519-only servers, TLS 1.3 only, no resumption), the built-in CAs and the built-in providers. |
+| `timesync` | Boots the QEMU image and runs its router-control against impersonated providers: the real, built-in provider list, with every DoH server's real addresses and some NTS servers bound in a network namespace of the test (QEMU's user network carries the router's IPv4 and IPv6, TCP and UDP there), DoH over HTTP/2 (`tests/timesync/doh_server.py`) and NTS (chrony) with certificates of a test CA. Tests that the impersonators are refused without the test CA; pinned sets resolving through their own DoH server with TLS 1.3, X25519MLKEM768 and HTTP/2; failure on an expired NTS or DoH certificate (accepted by the handshake, refused at the reported time), an untrusted CA, TLS 1.2, no HTTP/2, offsets 30 s apart, a reported time before the floor, a set taking over a minute; the retry of a refused HTTP/2 stream; an NTS redirect; the service stepping a clock 25 years off, stepping again after a restart (not synchronized), retrying a minute after a failure, and procd restarting it a minute after it was killed. The router's WAN has IPv4 only, like the carrier's (QEMU's user network does not deliver the guest's IPv6 TCP data); IPv6 preferred, and IPv4 used within a fraction of a second when IPv6 TCP or NTP gets no answer, are tested with router-control built for the build machine, in the same namespace. |
+| `parity` | Compares the router image with the QEMU image: every package both contain must have the same version and byte-identical files, and so must the programs added outside packages (mcp-register, router-control and its init script, the Wi-Fi password helper); the router has every kernel module package of the QEMU image except its test tooling; OpenWrt's kernel options (many of which default differently on small-flash targets like the router) are the same; and the kernels must agree on the options the sandboxes and the flash code depend on (namespaces, seccomp; flash partitions, squashfs, JFFS2, overlay), so that the `vm` and `flash` checks test what gets deployed. Not compared, because they differ between targets by design: the kernel and its modules, base-files and `mtd`. |
 
 To run a test outside the sandbox (e.g. while debugging):
 
 ```sh
 python3 tests/vm/router_test.py $(nix build --print-out-paths .#checks.x86_64-linux.vm.config)
 ```
+
+The timesync test needs unprivileged user namespaces (it creates its own
+network namespace). The control program's unit tests: `nix build
+.#checks.x86_64-linux.control -L`.
 
 ### Checks against the real router
 
@@ -202,10 +230,14 @@ nix/qemu-kernel-patches/       kernel patches for the QEMU machine of the flash 
 nix/source-build-host-deps.py  sources the build needs that `make download` skips
 nix/source-build-record-download.py  stand-in downloader that records requests
 nix/images.nix                 router image and QEMU test image: packages, files
+nix/rust-router.nix            Rust programs for the router: cross build, unit tests on its CPU
 nix/mcp-register.nix           mcp-register for the router; the laptop side for the tests
+nix/router-control.nix         the control program: build, unit tests, service files
 nix/tests.nix                  test derivations
 nix/apps.nix                   deploy and set-wifi-password
-tests/                         test programs (Python, standard library only)
+control/                       the control program (Rust)
+tests/                         test programs (Python, standard library only; the timesync
+                               test's DoH server also uses h2)
 ```
 
 ## Updating OpenWrt

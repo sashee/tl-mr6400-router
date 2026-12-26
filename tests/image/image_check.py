@@ -429,16 +429,15 @@ def test_build_info_records_the_commit():
     assert_equal(build_info, EXPECT["revision"] + "\n", "/etc/build-info")
 
 
-def test_mcp_register_is_a_position_independent_executable():
-    """mcp-register is a PIE for the router's CPU whose dynamic loader and
-    libraries are in the image."""
-    path = ROOT / "usr/bin/mcp-register"
+def check_position_independent_executable(relative):
+    """A PIE for the router's CPU whose dynamic loader and libraries are in the image."""
+    path = ROOT / relative
     assert os.access(path, os.X_OK), f"{path} is not executable"
     elf = subprocess.run(
         [CONFIG["readelf"], "--file-header", "--program-headers", "--dynamic", "--wide", str(path)],
         capture_output=True, text=True, check=True).stdout
-    assert re.search(r"^\s*Type:\s+DYN ", elf, re.M), "mcp-register is not position-independent"
-    assert re.search(r"^\s*Machine:\s+MIPS", elf, re.M), "mcp-register is not a MIPS program"
+    assert re.search(r"^\s*Type:\s+DYN ", elf, re.M), f"{relative} is not position-independent"
+    assert re.search(r"^\s*Machine:\s+MIPS", elf, re.M), f"{relative} is not a MIPS program"
     interpreter = re.search(r"program interpreter: (\S+)\]", elf).group(1)
     libraries = re.findall(r"\(NEEDED\)\s+Shared library: \[(\S+)\]", elf)
     # Where musl's loader finds the libraries.
@@ -446,7 +445,27 @@ def test_mcp_register_is_a_position_independent_executable():
     missing = [paths[0] for paths in candidates
                if not any(os.path.lexists(ROOT / p.lstrip("/")) for p in paths)]
     assert not missing, f"not in the image: {missing}"
-    print(f"mcp-register is {path.stat().st_size} bytes, needs {interpreter} and {libraries}")
+    print(f"{relative} is {path.stat().st_size} bytes, needs {interpreter} and {libraries}")
+
+
+def test_mcp_register_is_a_position_independent_executable():
+    check_position_independent_executable("usr/bin/mcp-register")
+
+
+def test_control_program_is_a_position_independent_executable():
+    check_position_independent_executable("usr/sbin/router-control")
+
+
+def test_control_program_starts_at_boot_and_is_restarted():
+    """procd runs router-control with the built-in configuration only (no test options),
+    restarts it a minute after it exits without limit, and it is started at boot."""
+    script = (ROOT / "etc/init.d/router-control").read_text()
+    commands = re.findall(r"^\s*procd_set_param command (.*)$", script, re.M)
+    assert_equal(commands, ["/usr/sbin/router-control"], "command")
+    respawn = re.findall(r"^\s*procd_set_param respawn (.*)$", script, re.M)
+    assert_equal(respawn, ["3600 60 0"], "respawn threshold, delay and retries")
+    link = ROOT / "etc/rc.d/S95router-control"
+    assert link.is_symlink() and os.readlink(link) == "../init.d/router-control", "not started at boot"
 
 
 if __name__ == "__main__":
@@ -480,4 +499,6 @@ if __name__ == "__main__":
         test_wifi_password_helper_is_executable,
         test_build_info_records_the_commit,
         test_mcp_register_is_a_position_independent_executable,
+        test_control_program_is_a_position_independent_executable,
+        test_control_program_starts_at_boot_and_is_restarted,
     ])

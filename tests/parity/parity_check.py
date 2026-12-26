@@ -46,6 +46,8 @@ EXERCISED = [
 ADDED = [
     "usr/bin/mcp-register",
     "usr/sbin/wifi-password",
+    "usr/sbin/router-control",
+    "etc/init.d/router-control",
 ]
 
 

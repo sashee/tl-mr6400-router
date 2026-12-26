@@ -322,7 +322,7 @@ def test_mcp_register_works_through_ssh_mcp():
 
 # The programs the spec requires to run in the sandboxes OpenWrt defines for
 # them.
-SANDBOXED = ["hostapd", "ntpd", "dnsmasq"]
+SANDBOXED = ["hostapd", "dnsmasq"]
 
 # Linux capabilities in bit order (include/uapi/linux/capability.h).
 CAPABILITIES = [
@@ -423,6 +423,14 @@ def test_services_run_in_their_sandboxes():
     print(f"sandboxed: {programs}")
     missing = [program for program in SANDBOXED if program not in programs]
     assert not missing, f"not running in a sandbox: {missing} (sandboxed: {programs})"
+
+
+def test_built_in_ntp_does_not_run():
+    """The control program synchronizes the clock (tests/timesync); the built-in NTP
+    client and server are off."""
+    assert_equal(named_section(export("system"), "ntp")["options"], EXPECT["ntp"]["options"], "system.ntp")
+    assert_equal(ssh("pidof ntpd", check=False).strip(), "", "ntpd processes")
+    assert "/usr/sbin/router-control" in ssh("ps w"), "router-control is not running"
 
 
 # --- DNS and firewall ---------------------------------------------------------
@@ -570,7 +578,10 @@ def test_lan_client_gets_address_dns_ipv6_and_internet():
         wait_until(client_ipv6, 180, 3, "an IPv6 address from the router's prefix")
         router_ipv6 = str(ula.network_address + 1)
         client.shell(f"ping -c 1 -W 5 {ROUTER_LAN}")
-        client.shell(f"ping6 -c 1 -W 5 {router_ipv6}")
+        # The address (DHCPv6) can come before the route to its prefix (the router's
+        # advertisement).
+        wait_until(lambda: " 0% packet loss" in client.shell(f"ping6 -c 1 -W 5 {router_ipv6}", check=False),
+                   60, 3, "the router over IPv6")
 
         # LAN -> LTE forwarding with NAT: reach a server on the host through the
         # router's WAN side.
@@ -744,6 +755,7 @@ ALL_TESTS = [
     test_mcp_register_keeps_its_error_messages,
     test_mcp_register_works_through_ssh_mcp,
     test_services_run_in_their_sandboxes,
+    test_built_in_ntp_does_not_run,
     test_dns_answers_on_lan,
     test_dns_uses_carrier_dns_servers,
     test_firewall_blocks_dns_from_lte_side,
