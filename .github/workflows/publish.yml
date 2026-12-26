@@ -1,0 +1,131 @@
+name: Publish
+
+# Releases the router image a run built and tested as `build-<commit>`, the
+# release of the commit it was built from. Called once that commit is on the
+# default branch, by every flow that puts one there: automerge and your own
+# pushes (ci.yml) and the flake update (update-flake.yml). The image comes from
+# the image check's runner in the same run (checks.yml), so the released bytes
+# are the tested ones, never a rebuild.
+#
+# Releases are kept; nothing deletes old ones.
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: >
+          Full hash of the commit on the default branch that the run's checks
+          built the image from.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # One publish at a time across all callers, so two runs for the same
+    # commit cannot both find it unreleased. A running one is never cancelled
+    # (that could leave a half-made release behind). GitHub keeps at most one
+    # waiting run per group: a newer one cancels an older waiting one, whose
+    # commit then needs its workflow re-run to be released.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      COMMIT: ${{ inputs.commit }}
+      TAG: build-${{ inputs.commit }}
+    steps:
+      - name: Check the commit hash
+        run: |
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::not a full commit hash: '$COMMIT'"
+            exit 1
+          fi
+
+      - name: Skip if already released
+        id: existing
+        # A second publish of the same commit (a re-run, or a push run and
+        # automerge both landing it) has nothing left to do. Any error other
+        # than "no such release" fails rather than reads as "not released".
+        run: |
+          if out=$(gh api "repos/$REPO/releases/tags/$TAG" --silent 2>&1); then
+            echo "::notice::$TAG is already released; nothing to publish"
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          elif grep -qF '(HTTP 404)' <<<"$out"; then
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Checkout
+        if: steps.existing.outputs.released == 'false'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download the image
+        if: steps.existing.outputs.released == 'false'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: router-image
+          path: ${{ runner.temp }}/image
+
+      - name: Install Nix
+        if: steps.existing.outputs.released == 'false'
+        uses: cachix/install-nix-action@a49548c11d9846ad46ecc0115273879b045f001c # v31.10.7
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Check that the image records the commit
+        if: steps.existing.outputs.released == 'false'
+        # /etc/build-info (nix/images.nix) names the commit the checks built
+        # the image from. Released as any other commit, the release and what
+        # the router reports would disagree: for example a pull request built
+        # as GitHub's test merge commit instead of the commit that landed.
+        env:
+          IMAGE_DIR: ${{ runner.temp }}/image
+        run: |
+          images=("$IMAGE_DIR"/*-squashfs-sysupgrade.bin)
+          if [ "${#images[@]}" -ne 1 ] || [ ! -f "${images[0]}" ]; then
+            echo "::error::expected one sysupgrade image in the artifact, got: ${images[*]}"
+            exit 1
+          fi
+          revision=$(nix shell --inputs-from . nixpkgs#python3 nixpkgs#squashfsTools \
+            -c python3 -I .github/scripts/image_revision.py "${images[0]}" unsquashfs)
+          if [ "$revision" != "$COMMIT" ]; then
+            echo "::error::the image records '$revision' in /etc/build-info, not $COMMIT"
+            exit 1
+          fi
+          echo "the image records $revision"
+
+      - name: Release
+        if: steps.existing.outputs.released == 'false'
+        # gh keeps the release a draft until every file is uploaded, so it is
+        # never visible with only some of them. --target creates the tag on
+        # the commit.
+        env:
+          IMAGE_DIR: ${{ runner.temp }}/image
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh release create "$TAG" "$IMAGE_DIR"/* \
+            --repo "$REPO" \
+            --target "$COMMIT" \
+            --title "$TAG" \
+            --notes "The router image built from $COMMIT and tested in $RUN_URL."
+
+      - name: Check that the tag is on the commit
+        # Also when the release already existed. A tag of that name made some
+        # other way would have been used as it was, ignoring --target.
+        run: |
+          tagged=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          if [ "$tagged" != "commit $COMMIT" ]; then
+            echo "::error::$TAG points at $tagged, not commit $COMMIT"
+            exit 1
+          fi
