@@ -25,6 +25,12 @@ jobs:
     # flag below only skips runs that *started* draft, so the merge step re-reads
     # it live (see the frozen-payload note on the triggers above). Owner-only so
     # fork PRs (read-only token anyway) are never merged unreviewed.
+    #
+    # Merging is a fast-forward: the base branch moves to the PR's head commit
+    # itself, the one the checks built (checks.yml checks out the PR head), so
+    # the commit that lands, its release and the image's /etc/build-info all
+    # have the same id. GitHub's merge methods all make new commits (even a
+    # rebase of a PR already on top of the base gets a new committer and id).
     needs: [checks]
     if: >
       github.event_name == 'pull_request' &&
@@ -32,34 +38,27 @@ jobs:
       github.event.pull_request.user.login == github.repository_owner &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    # Serialize merges: if several PRs go green at once, they merge one at a
-    # time and each later one re-checks the base branch (and correctly fails if
-    # it moved).
+    # Serialize merges: if several PRs go green at once, they land one at a
+    # time, and a later one that no longer contains the base branch fails.
     concurrency:
       group: automerge
     permissions:
       contents: write
-      pull-requests: write
+      pull-requests: read
+    outputs:
+      # The commit this run put on the base branch; empty when it landed
+      # nothing. publish-automerged releases it.
+      commit: ${{ steps.merge.outputs.commit }}
 
     steps:
-      - name: Merge PR (only if it matches what CI tested)
+      - name: Fast-forward the base branch to the tested commit
+        id: merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          # SHAs the test merge ref was built from. Comparing against them
-          # before merging closes the CI-ran-against-stale-code races:
-          # BASE_SHA guards the base branch moving under us, --match-head-commit
-          # guards a push to the PR branch after tests started (checked
-          # atomically by the merge API itself).
-          #
-          # The two races are not equally bad. A push to the PR branch also
-          # starts a fresh CI run whose own automerge does the merge, so this
-          # run has nothing left to do: notice + exit 0, no red run, no email.
-          # The base moving is different -- nothing re-triggers CI for this PR,
-          # so it stays a hard error asking for a rebase.
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # The commit the checks built and tested.
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Live PR facts in one call. All three can change after the run was
@@ -75,7 +74,7 @@ jobs:
 
           # Everything that means "this run has nothing left to do" comes
           # first, so an intentional draft/close never mails the red
-          # base-moved error below.
+          # not-on-top error below.
           if [ "$state" != "OPEN" ]; then
             echo "::notice::skipping automerge: PR #$PR is $state (already handled elsewhere)"
             exit 0
@@ -86,37 +85,46 @@ jobs:
             exit 0
           fi
 
-          # Cheap up-front check for the common case, so the usual path does
-          # not depend on GitHub's error wording. --match-head-commit below
-          # still covers the narrow window between this check and the merge.
+          # A push to the PR branch also starts a fresh CI run whose own
+          # automerge lands it, so this run has nothing left to do: notice +
+          # exit 0, no red run, no email. A push in the moment between this
+          # check and the fast-forward below still lands only the tested
+          # commit; the newer commits stay in the PR for their own run.
           if [ "$current_head" != "$HEAD_SHA" ]; then
             echo "::notice::skipping automerge: PR #$PR was pushed after CI started ($HEAD_SHA -> $current_head); the run for the new head will merge it"
             exit 0
           fi
 
+          # A fast-forward needs the tested commit to contain the base branch
+          # as it is now. Not the case: the PR was behind it when CI started,
+          # or the base moved during the run. Nothing re-triggers CI for this
+          # PR, so it is a hard error asking for a rebase.
           current_base=$(gh api "repos/$REPO/branches/$BASE_REF" --jq .commit.sha)
-          if [ "$current_base" != "$BASE_SHA" ]; then
-            echo "::error::$BASE_REF moved since CI ran ($BASE_SHA -> $current_base); update the PR branch to re-run CI against current $BASE_REF"
+          status=$(gh api "repos/$REPO/compare/$current_base...$HEAD_SHA" --jq .status)
+          case "$status" in
+            ahead) ;;
+            identical)
+              echo "::notice::skipping automerge: $BASE_REF is already at $HEAD_SHA"
+              exit 0
+              ;;
+            *)
+              echo "::error::PR #$PR is not on top of $BASE_REF ($current_base; compare: $status); rebase it onto $BASE_REF to re-run CI and merge"
+              exit 1
+              ;;
+          esac
+
+          # Non-force: GitHub refuses anything but a fast-forward, so if the
+          # base branch moved since the check above, nothing lands. Unlike
+          # GitHub's merge, this does not refuse a PR drafted in that moment.
+          # GitHub marks the PR merged once its head is on the base branch.
+          if ! out=$(gh api -X PATCH "repos/$REPO/git/refs/heads/$BASE_REF" \
+              -f sha="$HEAD_SHA" -F force=false 2>&1); then
+            echo "$out"
+            echo "::error::could not fast-forward $BASE_REF to $HEAD_SHA (did it move?); rebase PR #$PR onto $BASE_REF to re-run CI and merge"
             exit 1
           fi
-
-          if out=$(gh pr merge "$PR" --rebase --repo "$REPO" --match-head-commit "$HEAD_SHA" 2>&1); then
-            echo "$out"
-            exit 0
-          fi
-          echo "$out"
-          if grep -qF 'Head branch was modified' <<<"$out"; then
-            echo "::notice::skipping automerge: PR #$PR was pushed after CI started (head no longer $HEAD_SHA); the run for the new head will merge it"
-            exit 0
-          fi
-          # Drafted in the window between the check above and the merge. GitHub
-          # refuses to merge drafts, so nothing landed; re-read the flag rather
-          # than matching the error text, which is a generic "not mergeable".
-          if [ "$(gh pr view "$PR" --repo "$REPO" --json isDraft --jq .isDraft)" = true ]; then
-            echo "::notice::skipping automerge: PR #$PR became a draft while merging; mark it ready for review to re-run CI and merge"
-            exit 0
-          fi
-          exit 1
+          echo "commit=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "fast-forwarded $BASE_REF to $HEAD_SHA (PR #$PR)"
 
   publish:
     # Your own pushes to the default branch (merges outside automerge) and
@@ -134,9 +142,8 @@ jobs:
 
   publish-automerged:
     # The commit automerge put on the default branch: its `commit` output,
-    # empty when it merged nothing. The image is the PR's, so this only
-    # passes publish.yml's build-info check once automerge lands the tested
-    # commit itself (fast-forward) and the checks build that commit.
+    # empty when it merged nothing. It is the PR head the checks built, so
+    # the image they uploaded is this commit's.
     needs: [automerge]
     if: needs.automerge.outputs.commit != ''
     permissions:

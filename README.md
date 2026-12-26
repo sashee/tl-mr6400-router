@@ -193,10 +193,13 @@ These need the real router; see the checklist in
 
 GitHub Actions (`.github/`):
 
-- `ci.yml`: on every push and pull request, runs `checks.yml`. Pull requests
-  by the repository owner that pass are merged (rebased) automatically,
-  unless they are drafts, were pushed to after CI started, or their base
-  branch moved.
+- `ci.yml`: on every push and pull request, runs `checks.yml` (on a pull
+  request, its head commit). Pull requests by the repository owner that pass
+  are merged automatically by fast-forwarding the base branch to the tested
+  commit, so its id stays the same from the checks to the default branch.
+  Skipped for drafts and pull requests pushed to after CI started; a pull
+  request that is not on top of the base branch (it was behind, or the base
+  moved during the run) fails and needs a rebase.
 - `checks.yml` (reusable): lists the flake's checks and runs each on its own
   runner. Nothing is cached between runs or runners, so every one of them
   builds OpenWrt from source. The `image` check's runner also uploads the
