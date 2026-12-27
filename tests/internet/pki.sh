@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The certificates the timesync test's impersonated providers present.
+# The certificates the impersonated internet of the timesync and flash tests presents.
 #
 #   ca.pem                    the root the router is told to trust (--ca)
 #   doh-good.{pem,key}        leaf for every DoH server name, valid 2020-2100; the chain also
@@ -8,12 +8,15 @@
 #   doh-untrusted.{pem,key}   the same names, from a CA the router does not trust
 #   nts-good.{pem,key}        leaf for every NTS server name, valid 2020-2100
 #   nts-expired.{pem,key}     the same names, valid 2020-2021
+#   github-good.{pem,key}     leaf for the repository's host and its file host, valid 2020-2100
+#   github-expired.{pem,key}  the same names, valid 2020-2021
 #
-# Usage: pki.sh OUT "doh names" "nts names"
+# Usage: pki.sh OUT "doh names" "nts names" "github names"
 set -euo pipefail
 out=$1
 doh_names=$2
 nts_names=$3
+github_names=$4
 mkdir -p "$out"
 cd "$out"
 
@@ -59,4 +62,6 @@ leaf doh-expired intermediate "$doh_names" 20200101000000Z 20210101000000Z inter
 leaf doh-untrusted other "$doh_names" 20200101000000Z 21000101000000Z other.pem
 leaf nts-good intermediate "$nts_names" 20200101000000Z 21000101000000Z intermediate.pem
 leaf nts-expired intermediate "$nts_names" 20200101000000Z 20210101000000Z intermediate.pem
+leaf github-good intermediate "$github_names" 20200101000000Z 21000101000000Z intermediate.pem
+leaf github-expired intermediate "$github_names" 20200101000000Z 20210101000000Z intermediate.pem
 rm -f ./*.csr ./*.srl

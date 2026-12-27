@@ -105,7 +105,30 @@ impl Pki {
         groups: Vec<&'static dyn SupportedKxGroup>,
         alpn: &[&[u8]],
     ) -> Arc<ServerConfig> {
-        let (leaf, key) = self.leaf(host, "2020-01-01", "2100-01-01");
+        self.server_with(host, "2020-01-01", "2100-01-01", groups, alpn)
+    }
+
+    /// A TLS 1.3 server for `host` whose certificate is valid in the given period.
+    pub fn server_valid(
+        &self,
+        host: &str,
+        not_before: &str,
+        not_after: &str,
+        alpn: &[&[u8]],
+    ) -> Arc<ServerConfig> {
+        let groups = rustls::crypto::aws_lc_rs::default_provider().kx_groups;
+        self.server_with(host, not_before, not_after, groups, alpn)
+    }
+
+    fn server_with(
+        &self,
+        host: &str,
+        not_before: &str,
+        not_after: &str,
+        groups: Vec<&'static dyn SupportedKxGroup>,
+        alpn: &[&[u8]],
+    ) -> Arc<ServerConfig> {
+        let (leaf, key) = self.leaf(host, not_before, not_after);
         let provider = CryptoProvider { kx_groups: groups, ..rustls::crypto::aws_lc_rs::default_provider() };
         let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])

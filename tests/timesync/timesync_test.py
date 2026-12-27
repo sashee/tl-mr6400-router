@@ -1,29 +1,22 @@
-"""Time sync test: the control program of the QEMU (malta) image against impersonated
-providers.
-
-The router runs its real, built-in provider list. The test impersonates all of it, the way
-an attacker on the path would have to: in a network namespace of its own, it binds every
-DoH server's real addresses and a few NTS server addresses to the loopback device, serves
-DoH (doh_server.py, HTTP/2) and NTS (chrony) there with certificates of a test CA, and
-answers the NTS server names with those addresses. The router's WAN is QEMU's user network,
-which carries the router's TCP and UDP, over IPv4 and IPv6, to sockets in that namespace.
-The router trusts the test CA only where the test says so (--ca).
+"""Time sync and upgrade test: the control program of the QEMU (malta) image against the
+impersonated internet (tests/internet): its real, built-in providers and upgrade source,
+served in the test's network namespace with certificates of a test CA that the router trusts
+only where the test says so (--ca). The router's WAN is QEMU's user network, which carries
+the router's TCP and UDP, over IPv4 and IPv6, to sockets in that namespace.
 
 The router's WAN has IPv4 only, like the carrier's. IPv6 (preferred, and the fallback to
 IPv4 when IPv6 gets no answer) is tested with the program built for the build machine, run in
 the test's namespace: QEMU's user network completes IPv6 TCP handshakes but does not deliver
 the guest's TCP data (QEMU 11.1), so the router's own binary cannot be tested over IPv6.
 
-NTS servers (chronyd), by the last byte of their addresses 192.0.2.N and 2001:db8::N:
-  10 good       11 expired certificate    12 redirects NTP to ntp.redirect.test
-  13 30 s ahead 14 in 2021 (before the floor)
+The upgrade's failures are tested here; the QEMU machine has no firmware to upgrade (OpenWrt's
+sysupgrade refuses every image on malta). The flash test installs an image with it.
 
 Usage: timesync_test.py CONFIG.json
 """
 
 import gzip
 import json
-import os
 import pathlib
 import re
 import shutil
@@ -34,15 +27,13 @@ import time
 
 CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
 
-# Everything runs in a user and network namespace of its own, where binding the providers'
-# addresses and ports below 1024 is allowed.
-if os.environ.get("TIMESYNC_IN_NAMESPACE") != "1":
-    os.execve(CONFIG["unshare"], [CONFIG["unshare"], "--user", "--map-root-user", "--net",
-                                  sys.executable, "-u", *sys.argv],
-              {**os.environ, "TIMESYNC_IN_NAMESPACE": "1"})
-
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "internet"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "vm"))
+
+from internet import NTS_SERVERS as SERVERS, REDIRECT, Internet, enter_namespace, sh, v4, v6  # noqa: E402
+
+enter_namespace(CONFIG["unshare"])
 
 from harness import assert_equal, run_tests  # noqa: E402
 from machine import Machine, Ssh, free_port, wait_until  # noqa: E402
@@ -60,110 +51,14 @@ KEY = WORK / "id_ed25519"
 shutil.copy(CONFIG["testKey"], KEY)
 KEY.chmod(0o600)
 SSH_PORT = free_port()
-STATE = WORK / "doh-state.json"
-DOH_LOG = WORK / "doh.log"
-RUN = WORK / "run"  # chronyc sockets: chronyd wants a private directory
 ROUTER_CA = "/tmp/timesync-test-ca.pem"
-REDIRECT = "ntp.redirect.test"
-SERVERS = {"good": 10, "expired": 11, "redirect": 12, "skewed": 13, "past": 14}
 PINNED = ["dns.google/time.cloudflare.com", "dns10.quad9.net/nts.netnod.se"]
-PROCESSES = []
-STATE_DOC = {}
 
-
-def v4(n):
-    return f"192.0.2.{n}"
-
-
-def v6(n):
-    return f"2001:db8::{n}"
-
-
-def sh(*command):
-    subprocess.run(command, check=True)
-
-
-# --- the impersonated internet -------------------------------------------------
-
-def set_state(nts=None, modes=None):
-    """Every NTS name to the good server, except `nts` {name: server}; DoH server `modes`."""
-    servers = {s["host"]: "good" for s in NTS} | (nts or {})
-    answers = {name: {"A": [v4(SERVERS[s])], "AAAA": [v6(SERVERS[s])]} for name, s in servers.items()}
-    answers[REDIRECT] = {"A": [v4(SERVERS["redirect"])], "AAAA": [v6(SERVERS["redirect"])]}
-    STATE_DOC.update(answers=answers, modes=modes or {})
-    temporary = STATE.with_suffix(".new")
-    temporary.write_text(json.dumps(STATE_DOC))
-    temporary.rename(STATE)
-
-
-def chrony_config(name, n):
-    cert = "nts-expired" if name == "expired" else "nts-good"
-    lines = [
-        f"bindaddress {v4(n)}", f"bindaddress {v6(n)}", "local stratum 2", "manual", "allow all",
-        f"ntsserverkey {PKI}/{cert}.key", f"ntsservercert {PKI}/{cert}.pem", "ntsprocesses 0",
-        f"ntsdumpdir {WORK}/{name}", f"pidfile {WORK}/{name}.pid", "cmdport 0",
-        f"bindcmdaddress {RUN}/{name}.sock",
-    ]
-    if name == "redirect":
-        lines.append(f"ntsntpserver {REDIRECT}")
-    (WORK / name).mkdir()
-    path = WORK / f"{name}.conf"
-    path.write_text("\n".join(lines) + "\n")
-    return path
-
-
-def chronyc(name, command):
-    return subprocess.run([CONFIG["chronyc"], "-h", str(RUN / f"{name}.sock"), command],
-                          capture_output=True, text=True, env={**os.environ, "TZ": "UTC"}, check=False)
-
-
-def start(name, command):
-    log = open(WORK / f"{name}.out", "w")
-    PROCESSES.append((name, subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)))
-
-
-def start_internet():
-    ip = CONFIG["ip"]
-    sh(ip, "link", "set", "lo", "up")
-    addresses = [a for s in DOH for a in s["addresses"]]
-    addresses += [f(n) for n in SERVERS.values() for f in (v4, v6)]
-    for address in addresses:
-        if ":" in address:
-            sh(ip, "-6", "addr", "add", f"{address}/128", "dev", "lo", "nodad")
-        else:
-            sh(ip, "addr", "add", f"{address}/32", "dev", "lo")
-
-    set_state()
-    config = WORK / "doh.json"
-    config.write_text(json.dumps({
-        "providers": DOH, "state": str(STATE), "log": str(DOH_LOG), "ready": str(WORK / "doh-ready"),
-        "certs": {mode: [str(PKI / f"doh-{mode}.pem"), str(PKI / f"doh-{mode}.key")]
-                  for mode in ["good", "expired", "untrusted"]},
-    }))
-    start("doh", [CONFIG["python"], "-u", CONFIG["dohServer"], str(config)])
-
-    RUN.mkdir(mode=0o700)
-    for name, n in SERVERS.items():
-        start(name, [CONFIG["chronyd"], "-d", "-x", "-U", "-u", "root", "-f", str(chrony_config(name, n))])
-    wait_until(lambda: (WORK / "doh-ready").exists(), 60, 0.2, "the DoH servers")
-    wait_until(lambda: all(chronyc(n, "tracking").returncode == 0 for n in SERVERS), 60, 0.5, "chronyd")
-    ahead = time.strftime("%H:%M:%S %b %d %Y", time.gmtime(time.time() + 30))
-    for name, when in [("skewed", ahead), ("past", "00:00:00 Jun 01 2021")]:
-        result = chronyc(name, f"settime {when}")
-        assert result.returncode == 0 and "200 OK" in result.stdout, result
-
-
-def doh_events(since=0):
-    lines = DOH_LOG.read_text().splitlines() if DOH_LOG.exists() else []
-    return [json.loads(line) for line in lines[since:]]
-
-
-def doh_mark():
-    return len(doh_events())
-
-
-def queries(since):
-    return [e for e in doh_events(since) if e["event"] == "query"]
+INTERNET = Internet(CONFIG, WORK)
+set_state = INTERNET.set_state
+doh_events = INTERNET.doh_events
+doh_mark = INTERNET.doh_mark
+queries = INTERNET.queries
 
 
 # --- the router -----------------------------------------------------------------
@@ -248,7 +143,7 @@ def wait_for_log(pattern, since, timeout):
 # --- tests ----------------------------------------------------------------------
 
 def test_boots():
-    start_internet()
+    INTERNET.start()
     machine = Machine("router", router_args(), WORK)
     ROUTER.update(machine=machine, ssh=Ssh(KEY, SSH_PORT))
     ROUTER["ssh"].wait(timeout=900)
@@ -279,6 +174,182 @@ def test_impersonated_providers_are_not_trusted_without_the_test_ca():
     ssh("/etc/init.d/router-control stop")
     code, output = once(ca=False)
     assert code != 0 and "invalid peer certificate: UnknownIssuer" in output, output
+
+
+# --- the upgrade ----------------------------------------------------------------
+
+UPGRADE = EXPECT["upgrade"]
+# The commit the router runs, for the upgrade tests: the image's own has "-dirty" appended
+# when it is built from a modified checkout, which no repository names.
+RUNNING = "5555555555555555555555555555555555555555"
+NEWER = "0123456789abcdef0123456789abcdef01234567"
+UPGRADE_IMAGE = "/tmp/control-script-sysupgrade.bin"
+REFS_PATH = f"/{UPGRADE['repository']}.git/git-upload-pack"
+RELEASE_PATH = f"/{UPGRADE['repository']}/releases/download/build-{NEWER}/{UPGRADE['file']}"
+FILES_HOST = CONFIG["githubFilesHost"]
+
+
+def release_file():
+    """A 1 MiB release file (OpenWrt's sysupgrade refuses anything on the QEMU machine)."""
+    path = WORK / "release.bin"
+    if not path.exists():
+        path.write_bytes(bytes(range(256)) * 4096)
+    return path
+
+
+def upgrade_command(ca=True):
+    return " ".join(["router-control", *(["--ca", ROUTER_CA] if ca else []), "upgrade"])
+
+
+def router_upgrade(ca=True):
+    """`router-control upgrade` on the router: (exit code, output of it and of sysupgrade)."""
+    result = run(upgrade_command(ca))
+    output = result.stderr + result.stdout
+    print(output, end="")
+    return result.returncode, output
+
+
+def github_requests(since):
+    return [(e["host"], e["method"], e["path"]) for e in INTERNET.github_events(since) if e["event"] == "request"]
+
+
+def image_left_behind():
+    return run(f"[ -e {UPGRADE_IMAGE} ] && echo yes || echo no").stdout.strip() == "yes"
+
+
+def test_upgrade_needs_a_synchronized_clock():
+    # Without the test CA, the time sync fails, and so the upgrade asks nothing.
+    INTERNET.set_github(NEWER, {NEWER: release_file()})
+    mark = INTERNET.github_mark()
+    code, output = router_upgrade(ca=False)
+    assert code != 0, output
+    assert "time sync failed" in output, output
+    assert "upgrade failed: the system clock is not synchronized" in output, output
+    assert_equal(github_requests(mark), [], "requests to the repository")
+
+
+def test_upgrade_does_nothing_when_the_router_runs_the_newest_commit():
+    assert_equal(ssh("cat /etc/build-info"), EXPECT["revision"] + "\n", "/etc/build-info")
+    ssh(f"echo {RUNNING} > /etc/build-info")
+    INTERNET.set_github(RUNNING)
+    mark, dns = INTERNET.github_mark(), doh_mark()
+    code, output = router_upgrade()
+    assert_equal(code, 0, f"exit code ({output})")
+    assert "time sync: stepped the clock by" in output, output
+    assert f"upgrade: running {RUNNING}, the newest is {RUNNING}" in output, output
+    assert f"upgrade: up to date ({RUNNING})" in output, output
+    assert_equal(github_requests(mark), [(UPGRADE["host"], "POST", REFS_PATH)], "requests")
+    request = next(e for e in INTERNET.github_events(mark) if e["event"] == "request")
+    assert_equal(request["headers"].get("git-protocol"), "version=2", "Git-Protocol")
+    assert_equal(request["headers"].get("content-type"), "application/x-git-upload-pack-request", "Content-Type")
+    ls_refs = next(e for e in INTERNET.github_events(mark) if e["event"] == "ls-refs")
+    assert_equal((ls_refs["command"], ls_refs["arguments"]),
+                 ("command=ls-refs", [f"ref-prefix refs/heads/{UPGRADE['branch']}"]), "ls-refs request")
+    sessions = [e for e in INTERNET.github_events(mark) if e["event"] == "tls"]
+    assert sessions and all((e["version"], e["alpn"]) == ("TLSv1.3", "h2") for e in sessions), sessions
+    # The repository's name, asked of one DoH server.
+    lookups = [q for q in queries(dns) if q["name"] == UPGRADE["host"]]
+    assert_equal({q["type"] for q in lookups}, {"A", "AAAA"}, f"lookups of {UPGRADE['host']}")
+    assert_equal(len({q["provider"] for q in lookups}), 1, f"DoH servers asked ({lookups})")
+    assert not image_left_behind()
+
+
+def test_upgrade_waits_for_the_release_of_the_newest_commit():
+    INTERNET.set_github(NEWER)
+    code, output = router_upgrade()
+    assert code != 0, output
+    assert f"{RELEASE_PATH} answered HTTP 404" in output, output
+    assert not image_left_behind()
+
+
+def test_upgrade_follows_the_redirect_and_leaves_the_decision_to_sysupgrade():
+    INTERNET.set_github(NEWER, {NEWER: release_file()})
+    # An image a crashed run left behind is deleted.
+    ssh(f"echo left behind > {UPGRADE_IMAGE}")
+    mark, dns = INTERNET.github_mark(), doh_mark()
+    code, output = router_upgrade()
+    assert code != 0, output
+    assert f"upgrade: saved {release_file().stat().st_size} bytes" in output, output
+    assert "Firmware upgrade is not implemented for this platform." in output, output
+    assert "upgrade failed: sysupgrade -T refused the image" in output, output
+    requests = github_requests(mark)
+    assert_equal([r[:2] for r in requests],
+                 [(UPGRADE["host"], "POST"), (UPGRADE["host"], "GET"), (FILES_HOST, "GET")], "requests")
+    assert_equal(requests[1][2], RELEASE_PATH, "the release's path")
+    assert requests[2][2].startswith(f"/build-{NEWER}/{UPGRADE['file']}?token="), requests
+    # The redirect is logged without its signed query.
+    assert f"redirects (302) to https://{FILES_HOST}/build-{NEWER}/{UPGRADE['file']}" in output, output
+    assert "signed-and-secret" not in output, output
+    for host in [UPGRADE["host"], FILES_HOST]:
+        assert any(q["name"] == host for q in queries(dns)), f"{host} was not resolved with DoH"
+    assert not image_left_behind()
+
+
+def test_upgrade_refuses_a_file_larger_than_8_mib():
+    for mode, expected in [("oversize", "the file is larger than 8388608 bytes (9437184 bytes)"),
+                           ("oversize-unannounced", "the file is larger than 8388608 bytes")]:
+        INTERNET.set_github(NEWER, {NEWER: release_file()}, mode=mode)
+        code, output = router_upgrade()
+        assert code != 0, output
+        assert expected in output, f"{mode}: {output}"
+        assert "sysupgrade -T" not in output, output
+        assert not image_left_behind(), mode
+
+
+def test_upgrade_refuses_a_truncated_file():
+    INTERNET.set_github(NEWER, {NEWER: release_file()}, mode="truncated")
+    code, output = router_upgrade()
+    assert code != 0, output
+    assert f"cannot read the answer of https://{FILES_HOST}/build-{NEWER}" in output, output
+    assert not image_left_behind()
+
+
+def test_upgrade_checks_the_time_of_certificates():
+    INTERNET.set_github(NEWER, {NEWER: release_file()}, mode="expired")
+    code, output = router_upgrade()
+    assert code != 0, output
+    assert f"TLS with {UPGRADE['host']}" in output and "expired" in output, output
+
+
+def background(command):
+    """`command` on the router, over an SSH connection of its own, until killed."""
+    return subprocess.Popen([*ROUTER["ssh"].args("-o", "LogLevel=ERROR"), command],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def test_upgrades_do_not_overlap():
+    INTERNET.set_github(NEWER, {NEWER: release_file()}, mode="hang-refs")
+    mark = INTERNET.github_mark()
+    first = background(upgrade_command())
+    try:
+        wait_until(lambda: any(e["event"] == "ls-refs" for e in INTERNET.github_events(mark)), 120, 1,
+                   "the first run's ls-refs")
+        code, output = router_upgrade()
+    finally:
+        ssh("killall router-control || true")
+        first.wait(timeout=60)
+    assert code != 0, output
+    assert "/tmp/control-script-sysupgrade.lock is locked: another run is in progress" in output, output
+    # The killed run's lock went with it.
+    INTERNET.set_github(RUNNING)
+    code, output = router_upgrade()
+    assert_equal(code, 0, f"exit code after the other run was killed ({output})")
+
+
+def test_time_syncs_do_not_overlap():
+    set_state(modes={"dns10.quad9.net": "hang"})
+    mark = doh_mark()
+    arguments = " ".join(f"--set {s}" for s in PINNED)
+    first = background(f"router-control --ca {ROUTER_CA} --once --dry-run {arguments}")
+    try:
+        wait_until(lambda: any(e["event"] == "connect" and e["mode"] == "hang" for e in doh_events(mark)),
+                   60, 0.5, "the first run's DoH connection")
+        code, output = once()
+    finally:
+        first.wait(timeout=120)
+        set_state()
+    assert code != 0, output
+    assert "/tmp/control-script-time-sync.lock is locked: another run is in progress" in output, output
 
 
 def test_pinned_sets_use_their_own_doh_server_and_post_quantum_tls():
@@ -511,6 +582,15 @@ ALL_TESTS = [
     test_built_in_ntp_is_off,
     test_control_program_is_a_respawning_service,
     test_impersonated_providers_are_not_trusted_without_the_test_ca,
+    test_upgrade_needs_a_synchronized_clock,
+    test_upgrade_does_nothing_when_the_router_runs_the_newest_commit,
+    test_upgrade_waits_for_the_release_of_the_newest_commit,
+    test_upgrade_follows_the_redirect_and_leaves_the_decision_to_sysupgrade,
+    test_upgrade_refuses_a_file_larger_than_8_mib,
+    test_upgrade_refuses_a_truncated_file,
+    test_upgrade_checks_the_time_of_certificates,
+    test_upgrades_do_not_overlap,
+    test_time_syncs_do_not_overlap,
     test_pinned_sets_use_their_own_doh_server_and_post_quantum_tls,
     test_an_expired_nts_certificate_fails_the_run,
     test_an_expired_doh_certificate_fails_the_run,
@@ -545,14 +625,9 @@ if __name__ == "__main__":
     try:
         run_tests(selected_tests(sys.argv[2:]))
     except SystemExit:
-        for name, _ in PROCESSES:
-            print(f"--- {name} output (last lines)")
-            print("\n".join((WORK / f"{name}.out").read_text().splitlines()[-20:]))
-        print("--- DoH log (last lines)")
-        print("\n".join(DOH_LOG.read_text().splitlines()[-30:]) if DOH_LOG.exists() else "(none)")
+        INTERNET.report()
         raise
     finally:
         if "machine" in ROUTER:
             ROUTER["machine"].stop()
-        for _, process in PROCESSES:
-            process.kill()
+        INTERNET.stop()

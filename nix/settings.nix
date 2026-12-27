@@ -49,6 +49,17 @@
     ];
   };
 
+  # Where the control program's upgrade finds the newest build (spec/control-script.md):
+  # the commit of `branch` (git's ls-refs), and the file of that commit's release
+  # build-<commit>, which .github/workflows/publish.yml uploads under this name. Built into
+  # the program (nix/router-control.nix); the upgrade tests impersonate this host.
+  upgrade = {
+    host = "github.com";
+    repository = "sashee/tl-mr6400-router";
+    branch = "main";
+    file = "sysupgrade.bin";
+  };
+
   # Packages from the default package set that must not be in the image.
   removedPackages = [
     "apk-mbedtls" # package management

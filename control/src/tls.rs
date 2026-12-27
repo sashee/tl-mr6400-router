@@ -1,13 +1,15 @@
-//! TLS 1.3 client connections: post-quantum key exchange preferred, certificates checked with
-//! the time deferred (`verify.rs`), no session resumption (a resumed session presents no
-//! certificates to check).
+//! TLS 1.3 client connections: post-quantum key exchange preferred, no session resumption (a
+//! resumed session presents no certificates to check). Certificates are checked either with
+//! the time deferred (`verify.rs`, the time sync) or against the system clock (`checked_config`,
+//! everything else, which runs only while the clock counts as synchronized).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use rustls::ClientConfig;
-use rustls::client::Resumption;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -17,16 +19,30 @@ use crate::verify::{Deferred, Verifier};
 
 pub type Stream = TlsStream<TcpStream>;
 
-pub fn client_config(verifier: Arc<Verifier>, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>, String> {
+fn config(verifier: Arc<dyn ServerCertVerifier>, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>, String> {
     let mut config = ClientConfig::builder_with_provider(Arc::new(crate::crypto::provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("cannot configure TLS: {e}"))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Deferred(verifier)))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.resumption = Resumption::disabled();
     Ok(Arc::new(config))
+}
+
+/// For the time sync: the time check deferred to the time the NTS server reports.
+pub fn client_config(verifier: Arc<Verifier>, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>, String> {
+    config(Arc::new(Deferred(verifier)), alpn)
+}
+
+/// For everything else: certificates checked completely, against the system clock.
+pub fn checked_config(roots: RootCertStore, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>, String> {
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(crate::crypto::provider()))
+            .build()
+            .map_err(|e| format!("cannot build the certificate verifier: {e}"))?;
+    config(verifier, alpn)
 }
 
 pub fn server_name(host: &str) -> Result<ServerName<'static>, String> {
@@ -125,6 +141,33 @@ mod tests {
         connection.write_tls(&mut hello).unwrap();
         // supported_versions (43) lists exactly TLS 1.3 (0x0304).
         assert!(hello.windows(7).any(|w| w == [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]));
+    }
+
+    #[test]
+    fn the_checked_configuration_checks_the_time_too() {
+        let pki = Pki::new();
+        let checked = || checked_config(pki.roots(), &[b"h2"]).unwrap();
+        let current = pki.server_valid("a.example", "2020-01-01", "2100-01-01", &[b"h2"]);
+        let (client, _, _) = handshake(checked(), current, "a.example").unwrap();
+        assert_eq!(client.negotiated_key_exchange_group().unwrap().name(), NamedGroup::X25519MLKEM768);
+
+        let expired = pki.server_valid("a.example", "2020-01-01", "2021-01-01", &[b"h2"]);
+        let error = handshake(checked(), expired.clone(), "a.example").unwrap_err();
+        assert!(error.to_string().contains("expired"), "{error}");
+        let later = pki.server_valid("a.example", "2090-01-01", "2100-01-01", &[b"h2"]);
+        assert!(handshake(checked(), later, "a.example").unwrap_err().to_string().contains("not valid yet"));
+        // The time sync's configuration leaves the time to later.
+        assert!(handshake(client_config(pki.verifier(), &[b"h2"]).unwrap(), expired, "a.example").is_ok());
+
+        let other = Pki::new().server("a.example", vec![kx_group::X25519], &[]);
+        assert!(handshake(checked(), other, "a.example").unwrap_err().to_string().contains("UnknownIssuer"));
+        let current = pki.server_valid("a.example", "2020-01-01", "2100-01-01", &[b"h2"]);
+        assert!(
+            handshake(checked(), current, "b.example")
+                .unwrap_err()
+                .to_string()
+                .contains("not valid for name")
+        );
     }
 
     #[test]

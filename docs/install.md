@@ -89,6 +89,9 @@ once on the real router:
       `stepped the clock by` (a minute after a failure, it tries again), and
       `date` is right; `router-control --once --dry-run` succeeds
 - [ ] `nix run .#deploy` upgrades and the Wi-Fi password survives
+- [ ] `router-control upgrade` says `upgrade: up to date (<commit>)` when
+      `cat /etc/build-info` is the newest commit of `main` that has a release,
+      and installs that release otherwise (the router reboots)
 - [ ] after an upgrade, the bootloader, its settings and the calibration data
       are unchanged: `md5sum /dev/mtd0 /dev/mtd5 /dev/mtd6` shows
       `019be127db504612dc550e0b9b74477f` (boot),

@@ -12,11 +12,14 @@
 #             what gets deployed
 #   flash     the router image's root filesystem booted from a simulated
 #             copy of the router's flash: after a TFTP install, across a
-#             reboot, and through a real sysupgrade that keeps the settings
+#             reboot, and through real sysupgrades that keep the settings, as
+#             `nix run .#deploy` runs it and as the control program's upgrade
+#             runs it against the impersonated internet
 #   control   the control program's unit tests, on the build machine and on
 #             the router's CPU (emulated)
-#   timesync  the QEMU image's control program against impersonated DoH and
-#             NTS providers (its real, built-in list), in a network namespace
+#   timesync  the QEMU image's control program against the impersonated
+#             internet (its real, built-in DoH and NTS providers and upgrade
+#             source, tests/internet), in a network namespace
 { pkgs, lib, uci, settings, routerConfig, release, hardware, images, dropbearOptions, apps, mcpLaptop, revision, routerControl }:
 
 let
@@ -49,8 +52,8 @@ let
     inherit (release.router) maxImageBytes;
     # What /etc/build-info holds.
     inherit revision;
-    # The control program's providers and earliest believable time.
-    inherit (settings) timeSync;
+    # The control program's providers, upgrade source and earliest believable time.
+    inherit (settings) timeSync upgrade;
     inherit (routerControl) floor;
     # What the real router showed (nix/hardware.nix).
     inherit hardware;
@@ -61,12 +64,28 @@ let
 
   python = pkgs.python3;
 
-  # The certificates of the providers the timesync test impersonates.
-  timesyncPki = pkgs.runCommand "timesync-test-pki" { nativeBuildInputs = [ pkgs.openssl ]; } ''
-    bash ${../tests/timesync/pki.sh} $out \
+  # The impersonated internet of the timesync and flash tests (tests/internet):
+  # the host the impersonated repository redirects release files to (the real
+  # one is whatever the repository's host answers), the certificates, and what
+  # runs it.
+  githubFilesHost = "release-assets.githubusercontent.com";
+  internetPki = pkgs.runCommand "internet-test-pki" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    bash ${../tests/internet/pki.sh} $out \
       ${lib.escapeShellArg (toString (map (s: s.host) settings.timeSync.doh))} \
-      ${lib.escapeShellArg (toString (map (s: s.host) settings.timeSync.nts))}
+      ${lib.escapeShellArg (toString (map (s: s.host) settings.timeSync.nts))} \
+      ${lib.escapeShellArg "${settings.upgrade.host} ${githubFilesHost}"}
   '';
+  internet = {
+    pki = internetPki;
+    inherit githubFilesHost;
+    python = "${pkgs.python3.withPackages (p: [ p.h2 ])}/bin/python3";
+    dohServer = "${../tests}/internet/doh_server.py";
+    githubServer = "${../tests}/internet/github_server.py";
+    chronyd = "${pkgs.chrony}/bin/chronyd";
+    chronyc = "${pkgs.chrony}/bin/chronyc";
+    unshare = "${pkgs.util-linux}/bin/unshare";
+    ip = "${pkgs.iproute2}/bin/ip";
+  };
 
   runTest = name: { script, config, inputs ? [ ] }:
     let file = configFile name config; in
@@ -130,17 +149,10 @@ in
   timesync = runTest "timesync" {
     script = "${../tests}/timesync/timesync_test.py";
     inputs = [ pkgs.openssh ];
-    config = {
+    config = internet // {
       image = images.qemu;
       qemu = "${pkgs.qemu}/bin/qemu-system-mipsel";
       testKey = "${images.testKey}/id_ed25519";
-      pki = timesyncPki;
-      python = "${pkgs.python3.withPackages (p: [ p.h2 ])}/bin/python3";
-      dohServer = "${../tests}/timesync/doh_server.py";
-      chronyd = "${pkgs.chrony}/bin/chronyd";
-      chronyc = "${pkgs.chrony}/bin/chronyc";
-      unshare = "${pkgs.util-linux}/bin/unshare";
-      ip = "${pkgs.iproute2}/bin/ip";
       nft = "${pkgs.nftables}/bin/nft";
       # The program built for the build machine, for the IPv6 tests.
       hostControl = "${routerControl.hostBinary}/bin/router-control";
@@ -149,11 +161,13 @@ in
 
   flash = runTest "flash" {
     script = "${../tests}/flash/flash_test.py";
-    config = {
+    config = internet // {
       image = images.router;
-      # The QEMU machine's kernel, built with the flash simulation.
+      # The QEMU machine's kernel, built with the flash simulation, and its
+      # network card driver, for the upgrade.
       qemuImage = images.qemu;
       qemu = "${pkgs.qemu}/bin/qemu-system-mipsel";
+      unsquashfs = "${pkgs.squashfsTools}/bin/unsquashfs";
     };
   };
 

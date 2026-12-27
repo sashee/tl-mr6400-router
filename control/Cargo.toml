@@ -3,12 +3,12 @@ name = "router-control"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "The router's control program: time sync over DoH and NTS"
+description = "The router's control program: time sync over DoH and NTS, and upgrades"
 
 [dependencies]
 # Async I/O for the concurrent connection attempts (RFC 8305), the two sets that run at
-# once and the timeouts, on one thread.
-tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "macros", "io-util"] }
+# once, the timeouts, and the time sync and upgrade schedules side by side, on one thread.
+tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "macros", "io-util", "sync"] }
 # TLS 1.3 only (no `tls12` feature). The certificate verifier is replaceable, which is what lets
 # the time checks be deferred to the time the NTS server reports.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -40,7 +40,7 @@ rustls-pki-types = { version = "1.16", features = ["std"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "macros", "io-util", "test-util"] }
+tokio = { version = "1.55", default-features = false, features = ["rt", "net", "time", "macros", "io-util", "sync", "test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [[bin]]

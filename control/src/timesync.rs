@@ -46,8 +46,9 @@ pub async fn measure(context: &Context, number: usize, set: Set) -> Result<i64, 
     let mut evidence = Evidence::default();
 
     let resolver = doh::connect(doh, &context.doh_tls).await?;
-    log(format!("DoH {} at {} ({})", doh.host, resolver.peer, resolver.description));
-    evidence.record(format!("DoH {}", doh.host), resolver.chain.clone(), tls::server_name(doh.host)?);
+    let link = &resolver.connection;
+    log(format!("DoH {} at {} ({})", doh.host, link.peer, link.description));
+    evidence.record(format!("DoH {}", doh.host), link.chain.clone(), tls::server_name(doh.host)?);
 
     let addresses = resolver.resolve(nts.host).await?;
     log(format!("{} is {}", nts.host, addresses.describe()));

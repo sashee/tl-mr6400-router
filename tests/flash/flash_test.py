@@ -22,33 +22,48 @@ the settings partition (JFFS2 in rootfs_data) and sysupgrade.
    firmware partition with the kept settings appended and reboots.
 4. The upgraded system boots from the flash with the settings restored and
    everything else replaced.
-5. Outside the firmware partition the flash is unchanged, and the firmware
+5. The control program's upgrade (`router-control upgrade`) installs the
+   image: a time sync and the newest commit of the impersonated repository
+   (tests/internet), whose release holds the image, downloaded and installed
+   with the image's own sysupgrade.
+6. The upgraded system boots from the flash with the settings restored.
+7. Outside the firmware partition the flash is unchanged, and the firmware
    partition holds the image.
 
 What differs from the router: the kernel and the flash driver (block2mtd
 instead of the SPI flash driver); the image's kernel modules do not load
-into the QEMU kernel, so there is no radio, firewall, USB or network; and
-the running system detects the QEMU machine's board, so sysupgrade is told
-the router's.
+into the QEMU kernel, so there is no radio, firewall, USB or network (the
+upgrade's network card is the QEMU image's e1000 driver, loaded by hand,
+outside the image's network configuration); and the running system detects
+the QEMU machine's board, so sysupgrade is told the router's.
 
 Usage: flash_test.py CONFIG.json
 """
 
+import gzip
 import hashlib
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
 
+CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "internet"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "vm"))
+
+from internet import Internet, enter_namespace  # noqa: E402
+
+# The upgrade reaches the impersonated internet in a network namespace of the test.
+enter_namespace(CONFIG["unshare"])
 
 import firmware  # noqa: E402
 from hardware import MTD_WRITEABLE, Hardware, Partition  # noqa: E402
 from harness import assert_equal, run_tests  # noqa: E402
 from machine import Machine  # noqa: E402
 
-CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
 EXPECT = CONFIG["expectations"]
 FACTS = EXPECT["hardware"]
 HW = Hardware(FACTS)
@@ -77,6 +92,14 @@ SETTINGS_OFFSET = firmware.rootfs_data_offset(UPGRADE, HW.erase_size)
 FLASH = WORK / "flash.img"
 # The sysupgrade image, on a second disk.
 UPGRADE_DISK = WORK / "upgrade.img"
+# The QEMU image's network card driver, on a third disk.
+MODULE_DISK = WORK / "e1000.img"
+
+# The impersonated internet: the providers, with one NTS server for all their names, and the
+# repository, whose newest commit (not the image's) has the image as its release.
+INTERNET = Internet(CONFIG, WORK, nts=["good"])
+NEWEST = "fedcba9876543210fedcba9876543210fedcba98"
+ROUTER_CA = "/tmp/flash-test-ca.pem"
 
 PASSWORD = "correct horse battery staple"
 STATE = {}
@@ -124,7 +147,9 @@ def boot():
         "-kernel", str(KERNEL), "-append", COMMAND_LINE,
         "-drive", f"file={FLASH},format=raw,if=ide,index=0",
         "-drive", f"file={UPGRADE_DISK},format=raw,if=ide,index=1",
+        "-drive", f"file={MODULE_DISK},format=raw,if=ide,index=2",
         "-nic", "none",
+        "-netdev", "user,id=wan,ipv4=on,ipv6=off", "-device", "e1000,netdev=wan",
     ], WORK)
     STATE["machine"] = machine
     # The kernel mounted the root filesystem from the flash's rootfs part.
@@ -176,6 +201,27 @@ def host_keys():
     return sh("sha256sum /etc/dropbear/dropbear_*_host_key")
 
 
+def e1000_module():
+    """The QEMU image's e1000 driver, built for the kernel the machine boots."""
+    image = next(pathlib.Path(CONFIG["qemuImage"]).glob("*-rootfs-squashfs.img.gz"))
+    rootfs = WORK / "qemu-rootfs.img"
+    with gzip.open(image) as src, open(rootfs, "wb") as dst:
+        dst.write(src.read())
+    target = WORK / "qemu-rootfs"
+    subprocess.run([CONFIG["unsquashfs"], "-no-xattrs", "-q", "-d", str(target), str(rootfs), "lib/modules"],
+                   check=True, stdout=subprocess.DEVNULL)
+    modules = sorted(target.glob("lib/modules/*/e1000.ko"))
+    assert len(modules) == 1, f"expected one e1000.ko in the QEMU image, got {modules}"
+    return modules[0].read_bytes()
+
+
+def tell_sysupgrade_the_board():
+    """The running kernel's device tree is the QEMU machine's: tell sysupgrade and the upgrade
+    code it runs the router's board."""
+    board = FACTS["board"]
+    sh(f"echo '{board['compatible']}' > /tmp/sysinfo/board_name && echo '{board['model']}' > /tmp/sysinfo/model")
+
+
 def check_running_system(table_image):
     """What every boot from the flash must show. block2mtd is RAM-like
     (MTD_NO_ERASE), so the unaligned kernel and rootfs parts stay writable
@@ -197,6 +243,10 @@ def check_running_system(table_image):
 def test_first_boot_after_tftp_install():
     FLASH.write_bytes(tftp_installed_flash())
     UPGRADE_DISK.write_bytes(UPGRADE + bytes(-len(UPGRADE) % (1024 * 1024)))
+    module = e1000_module()
+    STATE["module_size"] = len(module)
+    MODULE_DISK.write_bytes(module + bytes(-len(module) % (1024 * 1024)))
+    INTERNET.start()
     boot()
     check_running_system(WRITTEN)
     assert_equal(uci("wireless.ap.disabled"), "1", "access point without a password")
@@ -223,10 +273,7 @@ def test_sysupgrade_writes_the_flash_and_keeps_the_settings():
     sh("uci set system.@system[0].hostname=drifted && uci commit system")
     copied = sh(f"head -c {len(UPGRADE)} /dev/sdb > /tmp/sysupgrade.bin && sha256sum /tmp/sysupgrade.bin")
     assert_equal(copied.split()[0], hashlib.sha256(UPGRADE).hexdigest(), "image copied to the router")
-    # The running kernel's device tree is the QEMU machine's: tell
-    # sysupgrade and the upgrade code it runs the router's board.
-    board = FACTS["board"]
-    sh(f"echo '{board['compatible']}' > /tmp/sysinfo/board_name && echo '{board['model']}' > /tmp/sysinfo/model")
+    tell_sysupgrade_the_board()
     # What `nix run .#deploy` runs.
     sh("sysupgrade -T /tmp/sysupgrade.bin")
     output = reboot("sysupgrade /tmp/sysupgrade.bin")
@@ -244,7 +291,41 @@ def test_upgraded_system_boots_with_the_settings():
                  "a file outside the kept settings")
 
 
-# --- 5. the flash itself ---------------------------------------------------------
+# --- 5. and 6. the control program's upgrade -------------------------------------
+
+def test_the_control_program_installs_the_newest_build():
+    sh("echo stale > /etc/stale-file")
+    sh("uci set system.@system[0].hostname=drifted && uci commit system")
+    # Its own network, outside the image's configuration: the service that would manage the
+    # card is stopped, and so is the control program's service (it would also sync the time).
+    sh("/etc/init.d/router-control stop; /etc/init.d/network stop")
+    sh(f"head -c {STATE['module_size']} /dev/sdc > /tmp/e1000.ko && insmod /tmp/e1000.ko")
+    sh("ip link set eth0 up && ip addr add 10.0.2.15/24 dev eth0 && ip route add default via 10.0.2.2")
+    ca = (pathlib.Path(CONFIG["pki"]) / "ca.pem").read_text().strip()
+    sh(f"cat > {ROUTER_CA} <<'EOF'\n{ca}\nEOF")
+    tell_sysupgrade_the_board()
+    release = WORK / "release.bin"
+    release.write_bytes(UPGRADE)
+    INTERNET.set_github(NEWEST, {NEWEST: release})
+    mark = INTERNET.github_mark()
+
+    output = reboot(f"router-control --ca {ROUTER_CA} upgrade")
+    for message in ["time sync: stepped the clock by", f"upgrade: running {EXPECT['revision']}, the newest is {NEWEST}",
+                    f"upgrade: saved {len(UPGRADE)} bytes", f"upgrade: installing {NEWEST}",
+                    "Performing system upgrade", "Appending jffs2 data from /tmp/sysupgrade.tgz to firmware",
+                    "Upgrade completed"]:
+        assert message in output, f"no {message!r} in the upgrade's output"
+    requests = [(e["host"], e["method"]) for e in INTERNET.github_events(mark) if e["event"] == "request"]
+    upgrade = EXPECT["upgrade"]
+    assert_equal(requests, [(upgrade["host"], "POST"), (upgrade["host"], "GET"), (CONFIG["githubFilesHost"], "GET")],
+                 "requests to the repository")
+
+
+def test_system_upgraded_by_the_control_program_boots_with_the_settings():
+    test_upgraded_system_boots_with_the_settings()
+
+
+# --- 7. the flash itself ---------------------------------------------------------
 
 def test_flash_outside_the_firmware_partition_is_unchanged():
     STATE["machine"].stop()
@@ -264,8 +345,14 @@ if __name__ == "__main__":
             test_settings_survive_a_reboot,
             test_sysupgrade_writes_the_flash_and_keeps_the_settings,
             test_upgraded_system_boots_with_the_settings,
+            test_the_control_program_installs_the_newest_build,
+            test_system_upgraded_by_the_control_program_boots_with_the_settings,
             test_flash_outside_the_firmware_partition_is_unchanged,
         ])
+    except SystemExit:
+        INTERNET.report()
+        raise
     finally:
         if "machine" in STATE:
             STATE["machine"].stop()
+        INTERNET.stop()

@@ -1,5 +1,5 @@
 //! The built-in configuration, generated from nix/settings.nix (nix/router-control.nix): the
-//! providers and the floor for the reported time.
+//! providers, the floor for the reported time, and where the upgrade looks for new builds.
 
 use std::net::IpAddr;
 
@@ -15,7 +15,17 @@ pub struct NtsServer {
     pub operator: &'static str,
 }
 
-// FLOOR: i64, DOH_SERVERS: &[DohServer], NTS_SERVERS: &[NtsServer]
+/// The repository whose builds the upgrade installs: `branch`'s newest commit, and the file
+/// `file` of that commit's release.
+pub struct Upgrade {
+    pub host: &'static str,
+    /// owner/name
+    pub repository: &'static str,
+    pub branch: &'static str,
+    pub file: &'static str,
+}
+
+// FLOOR: i64, DOH_SERVERS: &[DohServer], NTS_SERVERS: &[NtsServer], UPGRADE: Upgrade
 include!(env!("ROUTER_CONTROL_SETTINGS"));
 
 impl DohServer {
@@ -63,6 +73,18 @@ mod tests {
     #[test]
     fn two_independent_sets_can_be_chosen() {
         assert!(!crate::pick::choices(&doh_operators(), &nts_operators()).is_empty());
+    }
+
+    #[test]
+    fn the_upgrade_source_makes_valid_urls() {
+        assert!(crate::tls::server_name(UPGRADE.host).is_ok());
+        let parts: Vec<&str> = UPGRADE.repository.split('/').collect();
+        assert!(parts.len() == 2 && parts.iter().all(|p| !p.is_empty()), "{}", UPGRADE.repository);
+        let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b));
+        for part in [UPGRADE.repository, UPGRADE.branch, UPGRADE.file] {
+            assert!(!part.is_empty() && safe(part) && !part.contains(".."), "{part:?}");
+        }
+        assert!(!UPGRADE.file.contains('/'), "{}", UPGRADE.file);
     }
 
     #[test]

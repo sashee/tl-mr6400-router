@@ -1,25 +1,22 @@
 //! DNS over HTTPS (RFC 8484) over HTTP/2: POST queries to one server over one connection.
 
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::client::conn::http2::{self, SendRequest};
 use hyper::header::{ACCEPT, CONTENT_TYPE};
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::ClientConfig;
-use rustls::pki_types::CertificateDer;
-use tokio::task::JoinHandle;
 
 use crate::config::DohServer;
 use crate::eyeballs::{self, Addresses};
-use crate::{dns, random, tls};
+use crate::http::{self, detailed};
+use crate::{dns, random};
 
-pub const ALPN: &[&[u8]] = &[b"h2"];
+pub const ALPN: &[&[u8]] = http::ALPN;
 const DNS_MESSAGE: &str = "application/dns-message";
 const MAX_ANSWER: usize = 65_535;
 /// How often a query the server refused to process is sent again.
@@ -28,29 +25,7 @@ const REFUSED_RETRIES: usize = 3;
 /// A connection to a DoH server.
 pub struct Connection {
     server: &'static DohServer,
-    sender: SendRequest<Full<Bytes>>,
-    /// Drives the connection; aborted when the connection is dropped.
-    task: JoinHandle<()>,
-    pub peer: SocketAddr,
-    pub chain: Vec<CertificateDer<'static>>,
-    pub description: String,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// An error with its causes: hyper's own message alone is often just "http2 error".
-fn detailed(error: &dyn std::error::Error) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message = format!("{message}: {cause}");
-        source = cause.source();
-    }
-    message
+    pub connection: http::Connection,
 }
 
 /// Whether the server refused the stream before processing it (RFC 9113 §8.7): some servers
@@ -63,17 +38,8 @@ fn refused(error: &hyper::Error) -> bool {
 
 pub async fn connect(server: &'static DohServer, config: &Arc<ClientConfig>) -> Result<Connection, String> {
     let addresses = Addresses::known(server.addresses()?);
-    let (peer, stream) = tls::connect(config, server.host, addresses, 443).await?;
-    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-        return Err(format!("{} at {peer} does not offer HTTP/2", server.host));
-    }
-    let chain = tls::chain(&stream);
-    let description = tls::describe(&stream);
-    let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-        .await
-        .map_err(|e| format!("HTTP/2 with {} at {peer} failed: {}", server.host, detailed(&e)))?;
-    let task = tokio::spawn(async move { drop(connection.await) });
-    Ok(Connection { server, sender, task, peer, chain, description })
+    let connection = http::connect(config, server.host, addresses, 443).await?;
+    Ok(Connection { server, connection })
 }
 
 /// The addresses of type `qtype` in a DoH answer.
@@ -94,6 +60,10 @@ async fn answer(response: Response<Incoming>, id: u16, qtype: u16) -> Result<Vec
 }
 
 impl Connection {
+    pub fn host(&self) -> &'static str {
+        self.server.host
+    }
+
     fn request(&self, name: &str, qtype: u16) -> Result<(Request<Full<Bytes>>, u16), String> {
         let id = random::u16()?;
         let request = Request::post(format!("https://{}{}", self.server.host, self.server.path))
@@ -106,7 +76,7 @@ impl Connection {
 
     /// One query, on a stream of its own.
     fn query(&self, name: &str, qtype: u16) -> impl Future<Output = Result<Vec<IpAddr>, String>> + use<> {
-        let mut sender = self.sender.clone();
+        let mut sender = self.connection.sender.clone();
         let requests: Result<Vec<_>, String> =
             (0..=REFUSED_RETRIES).map(|_| self.request(name, qtype)).collect();
         async move {
