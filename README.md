@@ -205,7 +205,9 @@ GitHub Actions (`.github/`):
   builds OpenWrt from source. The `image` check's runner also uploads the
   router image it built (artifact `router-image`).
 - `publish.yml` (reusable): releases that image as `build-<commit>` once the
-  commit is on the default branch. `ci.yml` calls it for your own pushes to
+  commit is on the default branch. The release holds only the sysupgrade
+  image, named `sysupgrade.bin`; build the TFTP recovery image yourself
+  (`docs/install.md`). `ci.yml` calls it for your own pushes to
   the default branch and manual runs on it (and for automerge's commit), and
   `update-flake.yml` for the commit it pushed. It skips a commit that already
   has a release, runs one at a time, and refuses an image whose

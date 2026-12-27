@@ -7,6 +7,12 @@ name: Publish
 # the image check's runner in the same run (checks.yml), so the released bytes
 # are the tested ones, never a rebuild.
 #
+# The release holds one file: the sysupgrade image, renamed to
+# `sysupgrade.bin`. The router downloads it from
+# releases/download/build-<commit>/sysupgrade.bin, so that name must not
+# change. Anything else the build makes (TFTP recovery image, manifest, ...)
+# is rebuilt from the commit when needed.
+#
 # Releases are kept; nothing deletes old ones.
 on:
   workflow_call:
@@ -107,14 +113,17 @@ jobs:
 
       - name: Release
         if: steps.existing.outputs.released == 'false'
-        # gh keeps the release a draft until every file is uploaded, so it is
-        # never visible with only some of them. --target creates the tag on
-        # the commit.
+        # gh keeps the release a draft until the file is uploaded, so it is
+        # never visible without it. --target creates the tag on the commit.
+        # The checked image is the only *-squashfs-sysupgrade.bin (above).
         env:
           IMAGE_DIR: ${{ runner.temp }}/image
+          UPLOAD_DIR: ${{ runner.temp }}/upload
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          gh release create "$TAG" "$IMAGE_DIR"/* \
+          mkdir "$UPLOAD_DIR"
+          cp "$IMAGE_DIR"/*-squashfs-sysupgrade.bin "$UPLOAD_DIR/sysupgrade.bin"
+          gh release create "$TAG" "$UPLOAD_DIR/sysupgrade.bin" \
             --repo "$REPO" \
             --target "$COMMIT" \
             --title "$TAG" \
