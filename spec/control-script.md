@@ -103,6 +103,7 @@
 * a command that can be run via SSH
 
 * runs the [time sync](#time-sync)
+    * if it fails, it is retried up to 10 times with 5 seconds of waiting between the runs
 * runs the [upgrade process](#upgrade-process)
 
 ##### Auto upgrade
