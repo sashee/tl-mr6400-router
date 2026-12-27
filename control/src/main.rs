@@ -3,7 +3,8 @@
 //!
 //! Its services: the time sync, right after starting, then an hour after every successful run
 //! and a minute after every failed one; and the upgrade, once a day at 02:16 UTC. Over SSH,
-//! `router-control upgrade` runs a time sync and then the upgrade at once.
+//! `router-control upgrade` runs a time sync (retried up to 10 times, 5 s apart, while it
+//! fails) and then the upgrade at once.
 
 mod anchors;
 mod clock;
@@ -53,8 +54,9 @@ Synchronizes the clock with DoH and NTS servers: right away, then an hour after 
 successful run and a minute after every failed one; and installs the newest build once a day
 at 02:16 UTC. Runs until it is stopped.
 
-  upgrade        run the time sync and then the upgrade once; the exit code tells whether
-                 the router already runs the newest build (an installed one reboots it)
+  upgrade        run the time sync (retried up to 10 times, 5 s apart, while it fails) and
+                 then the upgrade once; the exit code tells whether the router already runs
+                 the newest build (an installed one reboots it)
   --ca FILE      also trust the CA certificates in FILE (PEM)
   --once         run the time sync once; the exit code tells whether it succeeded
   --dry-run      with --once: do not step the clock
@@ -200,9 +202,16 @@ fn start(options: Options) -> Result<ExitCode, String> {
         return Ok(succeeded(runtime.block_on(sync_logged(context, sets, false, options.dry_run))));
     }
     if options.upgrade {
-        // A new process: the clock counts as synchronized once this time sync succeeded.
+        // A new process: the clock counts as synchronized once one of these time syncs succeeded.
         return Ok(succeeded(runtime.block_on(async {
-            let synced = sync_logged(context, None, false, false).await;
+            let synced =
+                schedule::retried(schedule::MANUAL_RETRIES, schedule::MANUAL_RETRY_WAIT, |run| async move {
+                    if run > 0 {
+                        eprintln!("time sync: retry {run} of {}", schedule::MANUAL_RETRIES);
+                    }
+                    sync_logged(context, None, false, false).await
+                })
+                .await;
             run_upgrade(effects, synced).await.is_ok()
         })));
     }

@@ -78,7 +78,8 @@ Both `nix run` commands take an optional SSH target, default
   options (`--ca`, `--set`) are for the tests; the service passes none.
 
   It also upgrades the router, once a day when the clock shows 02:16 UTC, and
-  at once with `router-control upgrade` over SSH (a time sync first). A run
+  at once with `router-control upgrade` over SSH (a time sync first, retried up
+  to 10 times, 5 s apart, while it fails). A run
   needs the clock to count as synchronized and 8 MiB of available memory. It
   asks the repository in `nix/settings.nix` (`upgrade`) for the newest commit
   of `main` (git's protocol v2 `ls-refs`, one small POST, not the rate-limited

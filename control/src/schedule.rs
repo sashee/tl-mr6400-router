@@ -1,4 +1,5 @@
-//! When the time sync and the upgrade run, and whether the clock counts as synchronized.
+//! When the time sync and the upgrade run, how often the manually-triggered upgrade's time
+//! sync is retried, and whether the clock counts as synchronized.
 //!
 //! The time sync's intervals are measured with the monotonic clock (tokio's `Instant`), which a
 //! step of the system clock does not move. Nothing is persisted: a restarted program starts
@@ -20,6 +21,10 @@ pub const RETRY: Duration = Duration::from_secs(60);
 pub const SYNCED_FOR: Duration = Duration::from_secs(120 * 60);
 /// The upgrade runs once per UTC day, when the system clock shows this minute (UTC): 02:16.
 pub const UPGRADE_AT: i64 = (2 * 60 + 16) * 60 * SECOND;
+/// How many times the manually-triggered upgrade's time sync is retried after failing.
+pub const MANUAL_RETRIES: usize = 10;
+/// How long after a failed run of the manually-triggered upgrade's time sync the retry starts.
+pub const MANUAL_RETRY_WAIT: Duration = Duration::from_secs(5);
 
 const MINUTE: i64 = 60 * SECOND;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -48,6 +53,25 @@ where
         }
         sleep(delay_after(succeeded)).await;
     }
+}
+
+/// Run `sync` until a run succeeds, at most `1 + retries` times, each retry `wait` after the
+/// failed run finished; nothing is waited for after the last run. `sync` is given the run's
+/// number (0 for the first) and returns whether it succeeded. Whether a run succeeded.
+pub async fn retried<F, Fut>(retries: usize, wait: Duration, mut sync: F) -> bool
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for run in 0..=retries {
+        if run > 0 {
+            sleep(wait).await;
+        }
+        if sync(run).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// The UTC day (days since 1970) of the system time `now` (Unix nanoseconds), if the clock
@@ -159,6 +183,49 @@ mod tests {
         };
         let _ = tokio::time::timeout(Duration::from_secs(90), forever(sync, &last_success)).await;
         assert_eq!(*watcher.borrow(), Some(start + MINUTE));
+    }
+
+    /// Runs `retried` with the manually-triggered upgrade's retries and wait, with runs that
+    /// take `run_time` and succeed as `outcome` says (by run number); returns its result, the
+    /// (number, start second) of every run, and the seconds it took in all.
+    async fn manual(run_time: Duration, outcome: fn(usize) -> bool) -> (bool, Vec<(usize, u64)>, u64) {
+        let start = Instant::now();
+        let runs = Rc::new(RefCell::new(Vec::new()));
+        let recorded = runs.clone();
+        let sync = move |number: usize| {
+            let recorded = recorded.clone();
+            async move {
+                recorded.borrow_mut().push((number, start.elapsed().as_secs()));
+                sleep(run_time).await;
+                outcome(number)
+            }
+        };
+        let succeeded = retried(MANUAL_RETRIES, MANUAL_RETRY_WAIT, sync).await;
+        (succeeded, runs.take(), start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_time_sync_that_succeeds_is_not_repeated() {
+        assert_eq!(manual(Duration::from_secs(3), |_| true).await, (true, vec![(0, 0)], 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_manual_time_sync_is_retried_5_seconds_after_it_finished() {
+        let (succeeded, runs, took) = manual(Duration::from_secs(2), |n| n == 3).await;
+        assert!(succeeded);
+        assert_eq!(runs, [(0, 0), (1, 7), (2, 14), (3, 21)]);
+        assert_eq!(took, 23);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_time_sync_is_retried_up_to_10_times() {
+        let (succeeded, runs, took) = manual(Duration::ZERO, |_| false).await;
+        assert!(!succeeded);
+        assert_eq!(runs, (0..=10).map(|n| (n, 5 * n as u64)).collect::<Vec<_>>());
+        // No wait after the last run.
+        assert_eq!(took, 50);
+        // The 11th run may still succeed.
+        assert!(manual(Duration::ZERO, |n| n == 10).await.0);
     }
 
     const S: i64 = SECOND;

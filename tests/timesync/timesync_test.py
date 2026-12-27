@@ -217,15 +217,54 @@ def image_left_behind():
     return run(f"[ -e {UPGRADE_IMAGE} ] && echo yes || echo no").stdout.strip() == "yes"
 
 
+def runs_of(events, pause):
+    """The DoH connections of `events`, grouped into runs: a run ends where no connection
+    started for `pause` seconds. The (first, last) connection time of every run."""
+    times = [e["time"] for e in events if e["event"] == "connect"]
+    starts = [t for i, t in enumerate(times) if i == 0 or t - times[i - 1] > pause]
+    ends = [t for i, t in enumerate(times) if i == len(times) - 1 or times[i + 1] - t > pause]
+    return list(zip(starts, ends))
+
+
 def test_upgrade_needs_a_synchronized_clock():
-    # Without the test CA, the time sync fails, and so the upgrade asks nothing.
+    # Without the test CA, every time sync fails: it is retried 10 times, 5 s after each
+    # failed run, and then the upgrade asks nothing.
     INTERNET.set_github(NEWER, {NEWER: release_file()})
-    mark = INTERNET.github_mark()
+    mark, dns = INTERNET.github_mark(), doh_mark()
     code, output = router_upgrade(ca=False)
     assert code != 0, output
-    assert "time sync failed" in output, output
+    assert_equal(output.count("time sync failed"), 11, f"failed time syncs ({output})")
+    assert "time sync: retry 10 of 10" in output and "retry 11" not in output, output
     assert "upgrade failed: the system clock is not synchronized" in output, output
     assert_equal(github_requests(mark), [], "requests to the repository")
+    runs = runs_of(doh_events(dns), 4)
+    assert_equal(len(runs), 11, f"runs seen by the DoH servers ({runs})")
+    gaps = [later[0] - earlier[1] for earlier, later in zip(runs, runs[1:])]
+    assert all(gap >= 4.5 for gap in gaps), f"seconds between runs: {gaps}"
+
+
+def test_upgrade_goes_on_once_a_retried_time_sync_succeeds():
+    # Every DoH server fails until two runs failed; then a retry succeeds.
+    set_state(modes={s["host"]: "http1" for s in DOH})
+    INTERNET.set_github(RUNNING)
+    ssh(f"echo {RUNNING} > /etc/build-info")
+    mark = doh_mark()
+    upgrade = background(upgrade_command())
+    try:
+        wait_until(lambda: len(runs_of(doh_events(mark), 4)) >= 2, 120, 0.5, "two failed runs")
+        set_state()
+        output, _ = upgrade.communicate(timeout=300)
+    finally:
+        set_state()
+        if upgrade.poll() is None:
+            ssh("killall router-control || true")
+            upgrade.wait(timeout=60)
+    print(output, end="")
+    assert_equal(upgrade.returncode, 0, f"exit code ({output})")
+    assert output.count("does not offer HTTP/2") >= 2, output
+    assert "time sync: retry 1 of 10" in output, output
+    assert "time sync: stepped the clock by" in output, output
+    assert f"upgrade: up to date ({RUNNING})" in output, output
 
 
 def test_upgrade_does_nothing_when_the_router_runs_the_newest_commit():
@@ -584,6 +623,7 @@ ALL_TESTS = [
     test_impersonated_providers_are_not_trusted_without_the_test_ca,
     test_upgrade_needs_a_synchronized_clock,
     test_upgrade_does_nothing_when_the_router_runs_the_newest_commit,
+    test_upgrade_goes_on_once_a_retried_time_sync_succeeds,
     test_upgrade_waits_for_the_release_of_the_newest_commit,
     test_upgrade_follows_the_redirect_and_leaves_the_decision_to_sysupgrade,
     test_upgrade_refuses_a_file_larger_than_8_mib,
