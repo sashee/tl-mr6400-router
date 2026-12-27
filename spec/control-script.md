@@ -58,9 +58,9 @@
         * if there is any failure at or after this point in the script, delete this file
     * if the received bytes exceed 8MiB => abort the download
 * check the file with `sysupgrade -T <file>`
+* from this point, the file is not deleted
+* timeout coverage ends here
 * install with `sysupgrade <file>`
-    * the timeout does not apply for this operation
-    * if it returns => abort
 
 ### Services
 
