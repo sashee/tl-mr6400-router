@@ -110,3 +110,26 @@
 
 * once per UTC day
 * when the system clock shows 02:16 UTC
+
+#### Status LEDs
+
+* warning signal:
+    * blink signal1, turn off signal2 and signal3
+
+* runs every minute
+* for any error or if it takes more than 30 seconds
+    * kill all processes started by it
+    * switch to the warning signal
+    * abort
+
+* `uqmi -t 5000 -s -d /dev/cdc-wdm0 --get-serving-system`
+* if `registration` != `registered`
+    * warning signal
+    * finish the run
+* `uqmi -t 5000 -s -d /dev/cdc-wdm0 --get-signal-info`
+* rsrp to number of LEDs:
+    * < -110 => 0
+    * [-110, -100) => 1
+    * [-100, -90) => 2
+    * >= -90 => 3
+* turn on that many signalX, turn off the rest

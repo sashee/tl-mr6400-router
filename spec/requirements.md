@@ -22,6 +22,7 @@
 * regulatory domain: `HU`
 * SSID: `TP-Link_674C`
 * WPA2/WPA3 mixed mode
+* interface name: `phy0-ap0`
 
 ## System
 
@@ -56,6 +57,13 @@
 * pdptype: `ip`
     * this needs to be updated once ipv6 becomes supported by carrier
 * auth: `none`
+
+## LEDs
+
+* wlan LED: on when the Wi-Fi interface is up
+    * trigger: `netdev`
+    * dev: `phy0-ap0`
+    * mode: `link`
 
 ## mcp-register
 
