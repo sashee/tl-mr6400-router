@@ -55,8 +55,10 @@ The bootloader (U-Boot 1.1.3 of the 1.9.0 firmware) requests
    disabled.
 3. Set the Wi-Fi password: `nix run .#set-wifi-password`.
 
-With only the power LED lit and Wi-Fi off, the router is working as
-intended: Wi-Fi stays off until a password is set.
+With the power LED lit, the Wi-Fi LED off and the signal LEDs showing the
+LTE signal (or signal1 blinking: no network yet), the router is working as
+intended: Wi-Fi stays off until a password is set. The Wi-Fi LED lights up
+once it is.
 
 ## 5. Back up the factory partition
 

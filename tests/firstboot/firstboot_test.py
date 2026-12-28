@@ -109,12 +109,14 @@ def fresh_rootfs(name):
     return root
 
 
-def sh(root, script, stdin=None):
-    """Run a shell script inside the router's root filesystem."""
+def sh(root, script, stdin=None, binds=()):
+    """Run a shell script inside the router's root filesystem. binds: extra
+    "host:guest" paths."""
     result = subprocess.run(
         [
             CONFIG["proot"], "-q", CONFIG["qemu"], "-r", str(root), "-w", "/",
             "-b", "/nix", "-b", "/proc", "-b", "/dev", "-b", f"{DEVICE_TREE}:/proc/device-tree",
+            *(arg for bind in binds for arg in ("-b", bind)),
             "/bin/sh", "-c", "export PATH=/usr/sbin:/usr/bin:/sbin:/bin; " + script,
         ],
         input=stdin, capture_output=True, text=True, check=False,
@@ -151,6 +153,13 @@ def check_system(root):
     }, "system")
     # The built-in NTP is off: the control program synchronizes the clock.
     assert_equal(named_section(sections, "ntp"), EXPECT["ntp"], "system.ntp")
+    # The board's LAN and WAN LEDs as OpenWrt generates them, and the image's own.
+    leds = sections_of_type(sections, "led")
+    assert_equal(sorted(s["name"] for s in leds),
+                 sorted(["led_lan", "led_wan"] + [s["name"] for s in BOARD["leds"]]),
+                 "LED sections")
+    for led in BOARD["leds"]:
+        assert_equal(named_section(sections, led["name"]), led, f"system.{led['name']}")
 
 
 def check_network(root):
@@ -186,7 +195,7 @@ def check_wireless(root, key):
     expected = {
         "device": "radio0", "network": "lan", "mode": "ap",
         "ssid": EXPECT["wifi"]["ssid"], "encryption": EXPECT["wifi"]["encryption"],
-        "disabled": "0" if key else "1",
+        "ifname": EXPECT["wifi"]["ifname"], "disabled": "0" if key else "1",
     }
     if key:
         expected["key"] = key
@@ -245,6 +254,36 @@ def test_second_boot_keeps_configuration():
     check_wireless(root, key=None)
 
 
+# The router's LEDs (its device tree) as files: what the image's LED script
+# reads and writes. A trigger's own settings exist once it is chosen; the
+# netdev ones are there from the start, which the script checks for.
+LEDS = ["white:power", "white:lan", "white:wan", "white:wlan",
+        "white:signal1", "white:signal2", "white:signal3"]
+TRIGGERS = "[none] timer heartbeat default-on netdev switch0 phy0radio phy0tpt"
+
+
+def test_led_script_sets_up_the_wifi_led():
+    """/etc/init.d/led at boot: the Wi-Fi LED follows the access point's
+    interface (on while it is up, no blinking), and the signal LEDs are left
+    to the control program."""
+    leds = WORK / "leds"
+    for led in LEDS:
+        (leds / led).mkdir(parents=True)
+        for name, value in [("trigger", TRIGGERS), ("brightness", "0"), ("max_brightness", "1"),
+                            ("device_name", ""), ("link", "0"), ("tx", "0"), ("rx", "0")]:
+            (leds / led / name).write_text(value + "\n")
+    sh(FIRST["root"], "/etc/init.d/led start", binds=[f"{leds}:/sys/class/leds"])
+
+    def read(led, name):
+        return (leds / led / name).read_text().strip()
+
+    wlan = {name: read("white:wlan", name) for name in ["trigger", "device_name", "link", "tx", "rx"]}
+    assert_equal(wlan, {"trigger": "netdev", "device_name": EXPECT["wifi"]["ifname"],
+                        "link": "1", "tx": "0", "rx": "0"}, "white:wlan")
+    for led in ["white:signal1", "white:signal2", "white:signal3"]:
+        assert_equal(read(led, "trigger"), TRIGGERS, f"{led} trigger")
+
+
 def test_router_accepts_the_image_for_upgrade():
     """What `nix run .#deploy` runs on the router before upgrading: the
     image's own `sysupgrade -T` (board and compatibility in the image
@@ -284,6 +323,7 @@ uci set firewall.@rule[-1].target=ACCEPT
 uci set wireless.stale=wifi-iface
 uci set wireless.stale.device=radio0
 uci set wireless.stale.mode=ap
+uci set system.led_wlan.trigger=phy0tpt
 uci commit
 echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDriftDriftDriftDriftDriftDriftDriftDriftDrift stale' >> /etc/dropbear/authorized_keys
 echo 0000000000000000000000000000000000000000 > /etc/build-info
@@ -366,6 +406,7 @@ if __name__ == "__main__":
         test_first_boot_wifi_is_off_without_password,
         test_second_boot_keeps_configuration,
         test_router_accepts_the_image_for_upgrade,
+        test_led_script_sets_up_the_wifi_led,
         test_control_program_starts_on_the_router,
         test_wifi_password_helper_enables_access_point,
         test_wifi_password_helper_rejects_short_password,

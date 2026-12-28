@@ -2,7 +2,8 @@
 //! restarts it a minute after it exits.
 //!
 //! Its services: the time sync, right after starting, then an hour after every successful run
-//! and a minute after every failed one; and the upgrade, once a day at 02:16 UTC. Over SSH,
+//! and a minute after every failed one; the upgrade, once a day at 02:16 UTC; and the status
+//! LEDs, which show the LTE signal strength, right after starting and then every minute. Over SSH,
 //! `router-control upgrade` runs a time sync (retried up to 10 times, 5 s apart, while it
 //! fails) and then the upgrade at once.
 
@@ -25,6 +26,7 @@ mod ntske;
 mod pick;
 mod random;
 mod schedule;
+mod status;
 mod timesync;
 mod tls;
 mod upgrade;
@@ -51,8 +53,9 @@ usage: router-control [--ca FILE] [--once [--dry-run] [--set DOH/NTS --set DOH/N
        router-control [--ca FILE] upgrade
 
 Synchronizes the clock with DoH and NTS servers: right away, then an hour after every
-successful run and a minute after every failed one; and installs the newest build once a day
-at 02:16 UTC. Runs until it is stopped.
+successful run and a minute after every failed one; installs the newest build once a day at
+02:16 UTC; and shows the LTE signal strength on the signal LEDs, every minute. Runs until it
+is stopped.
 
   upgrade        run the time sync (retried up to 10 times, 5 s apart, while it fails) and
                  then the upgrade once; the exit code tells whether the router already runs
@@ -223,7 +226,12 @@ fn start(options: Options) -> Result<ExitCode, String> {
             let _ = run_upgrade(effects, synced).await;
         }
     });
-    runtime.block_on(async { tokio::join!(time_sync, upgrades) }).0
+    let status_leds = status::forever(
+        || status::read(status::uqmi),
+        |shown| status::show(Path::new(status::LED_ROOT), shown),
+        |line| eprintln!("{line}"),
+    );
+    runtime.block_on(async { tokio::join!(time_sync, upgrades, status_leds) }).0
 }
 
 fn main() -> ExitCode {

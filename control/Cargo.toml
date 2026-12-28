@@ -3,7 +3,7 @@ name = "router-control"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "The router's control program: time sync over DoH and NTS, and upgrades"
+description = "The router's control program: time sync over DoH and NTS, upgrades, and the status LEDs"
 
 [dependencies]
 # Async I/O for the concurrent connection attempts (RFC 8305), the two sets that run at

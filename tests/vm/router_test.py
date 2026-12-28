@@ -652,6 +652,10 @@ def test_wifi_access_point_after_setting_password():
     ap = named_section(export("wireless"), "ap")["options"]
     assert_equal(ap.get("ssid"), EXPECT["wifi"]["ssid"], "SSID")
     assert_equal(ap.get("encryption"), EXPECT["wifi"]["encryption"], "encryption")
+    # The pinned interface name is the one the access point runs on.
+    ifname = EXPECT["wifi"]["ifname"]
+    info = ssh(f"iw dev {shlex.quote(ifname)} info", check=False)
+    assert "type AP" in info, f"{ifname} is not the access point: {info!r}"
 
 
 def test_wifi_client_connects_with_wpa3():

@@ -33,7 +33,10 @@ let
     firewall = uci.normalizeSections routerConfig.firewall;
     ntp = builtins.head (uci.normalizeSections [ routerConfig.ntp ]);
     dropbear = uci.normalizeSections routerConfig.dropbear;
-    boards = lib.mapAttrs (_: board: { wan = uci.normalizeOptions board.wan; }) routerConfig.boards;
+    boards = lib.mapAttrs (_: board: {
+      wan = uci.normalizeOptions board.wan;
+      leds = uci.normalizeSections board.leds;
+    }) routerConfig.boards;
     inherit (settings) forbiddenPackages;
     requiredPackages = [
       "dropbear"

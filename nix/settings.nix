@@ -15,6 +15,8 @@
     country = "HU";
     # WPA2/WPA3 mixed mode.
     encryption = "sae-mixed";
+    # The access point's interface, pinned: the Wi-Fi LED follows it by name.
+    ifname = "phy0-ap0";
   };
 
   lte = {

@@ -32,6 +32,22 @@ let
       };
       # The MT7628 radio is 2.4 GHz only; OpenWrt's generated defaults fit.
       radioOptions = { };
+      # LED sections of /etc/config/system, beyond the LAN and WAN ones OpenWrt generates
+      # from the board. The Wi-Fi LED is on while the access point's interface is up. The
+      # signal LEDs belong to the control program.
+      leds = [
+        {
+          type = "led";
+          name = "led_wlan";
+          options = {
+            name = "wlan";
+            sysfs = "white:wlan";
+            trigger = "netdev";
+            dev = settings.wifi.ifname;
+            mode = "link";
+          };
+        }
+      ];
     };
 
     # QEMU malta test machine: eth0 and eth2 are LAN ports, eth1 stands in
@@ -55,6 +71,8 @@ let
         band = "2g";
         htmode = "HT20";
       };
+      # The machine has no LEDs.
+      leds = [ ];
     };
   };
 
@@ -233,6 +251,7 @@ let
     }
     ++ [ "# The control program synchronizes the clock; the built-in NTP is off." ]
     ++ uci.replaceSection "system" ntp
+    ++ lib.concatMap (uci.replaceSection "system") b.leds
     ++ [
       "uci commit system"
       ""
@@ -280,7 +299,7 @@ let
         device = "radio0";
         network = "lan";
         mode = "ap";
-        inherit (settings.wifi) ssid encryption;
+        inherit (settings.wifi) ssid encryption ifname;
       };
     }
     ++ [
