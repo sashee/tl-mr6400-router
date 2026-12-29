@@ -420,6 +420,19 @@ def test_wifi_password_helper_is_executable():
     assert os.access(ROOT / "usr/sbin/wifi-password", os.X_OK)
 
 
+def test_history_seed_runs_after_histfile_is_set():
+    """The login script that puts the mcp-register command into the shell
+    history is in the router image (the vm test logs in to the QEMU image
+    and presses the up arrow), and /etc/profile sources it after every
+    profile.d script that sets HISTFILE: in byte order, as ash sorts."""
+    seed = ROOT / EXPECT["historySeedPath"].lstrip("/")
+    assert seed.is_file(), f"{seed} missing"
+    assert EXPECT["historyCommand"] in seed.read_text(), f"{seed} lacks the command"
+    later = [p.name for p in seed.parent.glob("*.sh")
+             if p != seed and "HISTFILE" in p.read_text() and p.name.encode() > seed.name.encode()]
+    assert not later, f"set HISTFILE after {seed.name}: {later}"
+
+
 def test_build_info_records_the_commit():
     """/etc/build-info holds this repository's commit: the full hash, with
     "-dirty" for a build with uncommitted changes, and nothing else."""
@@ -497,6 +510,7 @@ if __name__ == "__main__":
         test_kernel_supports_the_service_sandboxes,
         test_configuration_script_is_installed,
         test_wifi_password_helper_is_executable,
+        test_history_seed_runs_after_histfile_is_set,
         test_build_info_records_the_commit,
         test_mcp_register_is_a_position_independent_executable,
         test_control_program_is_a_position_independent_executable,

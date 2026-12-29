@@ -36,7 +36,7 @@ from harness import (  # noqa: E402
     run_tests,
     sections_of_type,
 )
-from machine import Machine, Ssh, free_port, wait_until  # noqa: E402
+from machine import Machine, Ssh, Terminal, free_port, wait_until  # noqa: E402
 import mcp  # noqa: E402
 
 CONFIG = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -110,8 +110,23 @@ def boot_router(name):
     return machine, ssh
 
 
+def reboot():
+    """Reboot the router and wait until the boot has finished."""
+    machine = STATE["machine"]
+    mark = machine.console.position()
+    STATE["ssh"].run("reboot", check=False)
+    machine.console.wait_for(r"reboot: Restarting system", 120, mark)
+    machine.console.wait_for(r"Please press Enter to activate this console", 900, mark)
+    wait_for_boot(STATE["ssh"])
+
+
 def ssh(command, **kwargs):
     return STATE["ssh"](command, **kwargs)
+
+
+def login():
+    """An interactive SSH session: a terminal, as `ssh root@router` gives one."""
+    return Terminal(STATE["ssh"])
 
 
 def export(config):
@@ -316,6 +331,44 @@ def test_mcp_register_works_through_ssh_mcp():
         broker.wait()
         server.stop()
         log.close()
+
+
+# --- shell history ------------------------------------------------------------
+# Every interactive SSH session has the mcp-register command in the shell
+# history: the up arrow brings it. OpenWrt keeps the history in /tmp, so it
+# starts empty at every boot.
+
+HISTORY_COMMAND = EXPECT["historyCommand"]
+
+
+def assert_recalls(*expected):
+    """Log in with a terminal and press the up arrow once for each of
+    `expected`, newest first: after each press, the command line must be
+    that entry. Runs nothing, so the history stays as it was."""
+    with login() as terminal:
+        for entry in expected:
+            terminal.type(Terminal.UP)
+            terminal.wait_for_input(entry)
+
+
+def test_first_login_finds_mcp_register_in_shell_history():
+    """The first interactive session since the boot: the history is empty."""
+    assert_recalls(HISTORY_COMMAND)
+
+
+def test_shell_history_gets_mcp_register_only_if_missing():
+    """A login leaves the history alone while the command is in it, so the
+    last command typed stays the first one the up arrow brings; once the
+    command has gone from the history, the next login adds it again."""
+    with login() as terminal:
+        terminal.run("uname -n")
+    assert_recalls("uname -n", HISTORY_COMMAND)
+
+    # A login shell, for the HISTFILE that /etc/profile sets.
+    STATE["ssh"].run("sh -l", stdin=(
+        f'grep -vxF -e {shlex.quote(HISTORY_COMMAND)} "$HISTFILE" > /tmp/history.new\n'
+        'mv /tmp/history.new "$HISTFILE"\n'))
+    assert_recalls(HISTORY_COMMAND, "uname -n")
 
 
 # --- service sandboxes --------------------------------------------------------
@@ -719,14 +772,10 @@ def test_upgrade_keeps_wifi_password_and_restores_settings():
                               stdin=b"").stdout
     STATE["machine"].stop()
 
-    machine, upgraded = boot_router("upgraded")
+    _, upgraded = boot_router("upgraded")
     upgraded.run("cat > /tmp/backup.tgz", stdin=backup)
     upgraded(APPLY_UPGRADE)
-    mark = machine.console.position()
-    upgraded.run("reboot", check=False)
-    machine.console.wait_for(r"reboot: Restarting system", 120, mark)
-    machine.console.wait_for(r"Please press Enter to activate this console", 900, mark)
-    wait_for_boot(upgraded)
+    reboot()
 
     assert_equal(ssh("uname -n").strip(), EXPECT["hostname"], "hostname")
     # Otherwise SSH clients would refuse the router after every upgrade.
@@ -745,6 +794,16 @@ def test_upgrade_keeps_wifi_password_and_restores_settings():
     wait_until(access_point_up, 120, 3, "the access point after the upgrade")
 
 
+def test_shell_history_gets_mcp_register_after_reboot():
+    """The reboot empties the history: had it kept the command typed
+    before, that would be the first one the up arrow brings. Last: it
+    reboots the router."""
+    with login() as terminal:
+        terminal.run("uname -n")
+    reboot()
+    assert_recalls(HISTORY_COMMAND)
+
+
 ALL_TESTS = [
     test_boots_and_applies_configuration,
     test_hostname_and_timezone,
@@ -758,6 +817,8 @@ ALL_TESTS = [
     test_mcp_register_is_on_the_path,
     test_mcp_register_keeps_its_error_messages,
     test_mcp_register_works_through_ssh_mcp,
+    test_first_login_finds_mcp_register_in_shell_history,
+    test_shell_history_gets_mcp_register_only_if_missing,
     test_services_run_in_their_sandboxes,
     test_built_in_ntp_does_not_run,
     test_dns_answers_on_lan,
@@ -773,6 +834,7 @@ ALL_TESTS = [
     test_wifi_client_connects_with_wpa2,
     test_wifi_client_with_wrong_password_is_rejected,
     test_upgrade_keeps_wifi_password_and_restores_settings,
+    test_shell_history_gets_mcp_register_after_reboot,
 ]
 
 

@@ -25,6 +25,11 @@
     auth = "none";
   };
 
+  mcpRegister = {
+    # In the shell history of every interactive SSH session (nix/router-config.nix).
+    historyCommand = "mcp-register --prefix sh -c";
+  };
+
   # The providers of the control program's time sync (spec/providers.md). Built into the
   # program (nix/router-control.nix); the timesync test impersonates all of them.
   timeSync = {

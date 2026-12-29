@@ -118,7 +118,10 @@ Both `nix run` commands take an optional SSH target, default
   `ssh-mcp root@192.168.1.1 -- mcp-register --prefix …` (dotfiles' `ssh-mcp`
   forwards the broker's socket). The router's binary only changes with a new
   image, so after a change to the protocol between mcp-register and the
-  broker, deploy a new image.
+  broker, deploy a new image. In an interactive SSH session, the up arrow
+  brings `mcp-register --prefix sh -c`: `/etc/profile.d/zz_history-seed.sh`
+  adds it to the shell history at every login if it is not there (OpenWrt
+  keeps the history in `/tmp`, which every boot empties).
 - **Removed packages**: package manager, PPP, HTTPS client libraries,
   wpa_supplicant (`nix/settings.nix`): the access point runs on
   `hostapd-basic-mbedtls` instead of OpenWrt's default `wpad-basic-mbedtls`

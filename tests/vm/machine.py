@@ -1,10 +1,16 @@
 """A minimal QEMU machine driver: serial console, HMP monitor and SSH."""
 
+import fcntl
+import os
 import pathlib
+import pty
 import re
+import select
 import socket
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 import uuid
@@ -201,3 +207,108 @@ class Ssh:
                 return False
 
         wait_until(ready, timeout, 2, f"SSH on port {self.port}")
+
+
+class Terminal:
+    """An interactive SSH login in a pseudo-terminal, what `ssh root@router`
+    gives a person: a login shell with line editing. Use it in a `with`
+    statement; leaving it logs out without running anything."""
+
+    UP = "\x1b[A"
+    # The shell's prompt (PS1 of OpenWrt's /etc/profile).
+    PROMPT = re.compile(r"\S+@\S+:\S*# ")
+    # Escape sequences, bell and backspace: they move the cursor, beep or
+    # change how text looks, but write no text.
+    CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\a]*\a|[\a\b]")
+
+    def __init__(self, ssh, timeout=60):
+        master, slave = pty.openpty()
+        # Wide enough that no command line wraps.
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 200, 0, 0))
+        # TERM=vt100: no window title escape sequence in the prompt.
+        self.process = subprocess.Popen(
+            ssh.args("-tt", "-o", "LogLevel=ERROR"),
+            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+            env={**os.environ, "TERM": "vt100"})
+        os.close(slave)
+        self._master = master
+        self._output = b""
+        try:
+            self._wait(self._at_prompt, timeout, "prompt after logging in")
+        except BaseException:
+            self.close(log_out=False)
+            raise
+        self.prompt = self.line()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, error, *_):
+        # After a failure, only clean up: logging out could fail too and
+        # hide the first error.
+        self.close(log_out=error is None)
+
+    def line(self):
+        """The text of the line the cursor is on."""
+        last = self._output.rsplit(b"\n", 1)[-1]
+        return self.CONTROL.sub(b"", last).rsplit(b"\r", 1)[-1].decode(errors="replace")
+
+    def type(self, keys):
+        os.write(self._master, keys.encode())
+
+    def run(self, command, timeout=60):
+        """Type a command and Enter; wait for the next prompt."""
+        mark = len(self._output)
+        self.type(command + "\r")
+        self._wait(lambda: b"\n" in self._output[mark:] and self._at_prompt(), timeout,
+                   f"prompt after `{command}`")
+
+    def wait_for_input(self, expected, timeout=10):
+        """Wait until the command line being edited is `expected`."""
+        self._wait(lambda: self.line() == self.prompt + expected, timeout,
+                   f"command line {expected!r}")
+
+    def close(self, log_out=True, timeout=30):
+        """Drop the command line being edited (Ctrl-C), log out (Ctrl-D on
+        the empty line: nothing goes into the history) and wait for ssh to
+        exit; without log_out, just end ssh."""
+        try:
+            if log_out and self.process.poll() is None:
+                mark = len(self._output)
+                self.type("\x03")
+                self._wait(lambda: b"\n" in self._output[mark:] and self._at_prompt(), timeout,
+                           "prompt after Ctrl-C")
+                self.type("\x04")
+                deadline = time.monotonic() + timeout
+                while self._read(deadline - time.monotonic()):
+                    pass
+                self.process.wait(max(deadline - time.monotonic(), 1))
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            os.close(self._master)
+
+    def _at_prompt(self):
+        return self.PROMPT.fullmatch(self.line())
+
+    def _read(self, timeout):
+        """Add what arrives within `timeout` to the output; False when
+        nothing did or ssh has exited."""
+        if timeout <= 0 or not select.select([self._master], [], [], timeout)[0]:
+            return False
+        try:
+            chunk = os.read(self._master, 4096)
+        except OSError:  # EIO: ssh has exited, the terminal is closed
+            chunk = b""
+        self._output += chunk
+        return bool(chunk)
+
+    def _wait(self, condition, timeout, what):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if not self._read(deadline - time.monotonic()):
+                raise TimeoutError(
+                    f"no {what} after {timeout}s (ssh exited: {self.process.poll() is not None}); "
+                    f"the terminal's line: {self.line()!r}; output:\n"
+                    f"{self._output.decode(errors='replace')}")

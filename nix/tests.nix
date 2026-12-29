@@ -4,7 +4,8 @@
 #   firstboot the router image's first boot and a settings-keeping upgrade,
 #             emulated with proot + qemu-user on its real root filesystem
 #   vm        the QEMU (malta) image booted in QEMU: SSH, mcp-register through
-#             ssh-mcp, service sandboxes, firewall, LAN client (DHCP, DNS,
+#             ssh-mcp and in the shell history of an interactive login (a
+#             terminal), service sandboxes, firewall, LAN client (DHCP, DNS,
 #             IPv6, NAT), Wi-Fi (WPA2/WPA3) and upgrade
 #   parity    the router and the QEMU image contain the same userland
 #             binaries and kernel modules, and their kernels the same
@@ -29,7 +30,8 @@ let
     inherit (settings) hostname timezone wifi lte;
     authorizedKeys = settings.ssh.authorizedKeys;
     sshPort = settings.ssh.port;
-    inherit (routerConfig) scriptPath;
+    inherit (routerConfig) scriptPath historySeedPath;
+    inherit (settings.mcpRegister) historyCommand;
     firewall = uci.normalizeSections routerConfig.firewall;
     ntp = builtins.head (uci.normalizeSections [ routerConfig.ntp ]);
     dropbear = uci.normalizeSections routerConfig.dropbear;
