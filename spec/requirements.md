@@ -76,6 +76,9 @@
     * keeps its error messages
     * panic can abort immediately
 
+* in every new interactive SSH session the `mcp-register --prefix sh -c` command is in the shell history
+    * added only if not present already
+
 ## Control script
 
 * [control script](./control-script.md)
