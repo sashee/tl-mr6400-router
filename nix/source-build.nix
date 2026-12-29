@@ -277,8 +277,11 @@ let
   # top of the toolchain layer. `kernelConfig` lines are added to the
   # target's kernel configuration (target/linux/<target>/config-<version>,
   # which overrides the generic one), `kernelPatches` to the target's kernel
-  # patches. `makeFlags` are added to every make run.
-  mkPlatform = { name, machine, config, kernelConfig ? [ ], kernelPatches ? [ ], makeFlags ? "", passthru ? { } }:
+  # patches. `packagePatches` maps a package's directory (under package/) to
+  # a directory of patches that are added to its own; one that no longer
+  # applies, for example because OpenWrt has it now, fails the build.
+  # `makeFlags` are added to every make run.
+  mkPlatform = { name, machine, config, kernelConfig ? [ ], kernelPatches ? [ ], packagePatches ? { }, makeFlags ? "", passthru ? { } }:
     let
       inherit (machine) target variant;
       kernelConfigFile = pkgs.writeText "openwrt-${name}-kernel-config" (lib.concatLines kernelConfig);
@@ -311,7 +314,10 @@ let
             mkdir -p "target/linux/${target}/patches-''${file##*/config-}"
             cp ${patch} "target/linux/${target}/patches-''${file##*/config-}/${baseNameOf patch}"
           done
-        '') kernelPatches}
+        '') kernelPatches}${lib.concatStrings (lib.mapAttrsToList (package: patches: ''
+          mkdir -p package/${package}/patches
+          cp ${patches}/*.patch package/${package}/patches/
+        '') packagePatches)}
         cp -rL ${sources} dl
         chmod -R u+w dl
         # The ImageBuilder tarball is unpacked right away (installPhase);
@@ -359,6 +365,14 @@ let
       name = "router";
       machine = release.router;
       config = targetConfig release.router ++ platformOptions;
+      # Fixes of the router's Wi-Fi driver (mt7603e) from upstream mt76,
+      # which are in OpenWrt's main branch but not in 25.12: how it handles
+      # frames, among them BlockAck requests, for a client that enters or
+      # leaves power save. To try against internet stalls of 8 to 48 s, in
+      # which a client acknowledges the frames of one Wi-Fi priority (TID)
+      # but does not process them. Remove them when OpenWrt's mt76 is from
+      # 2026-12-14 or later.
+      packagePatches."kernel/mt76" = ./mt76-patches;
     };
 
     # Built like the router, so that the VM tests run the router's userland

@@ -275,6 +275,7 @@ nix/router-config.nix          settings -> uci-defaults script and files overlay
 nix/uci.nix                    UCI rendering helpers
 nix/source-build.nix           OpenWrt from source: toolchain, platforms, images
 nix/qemu-kernel-patches/       kernel patches for the QEMU machine of the flash test
+nix/mt76-patches/              Wi-Fi driver fixes from upstream mt76 for the router
 nix/source-build-host-deps.py  sources the build needs that `make download` skips
 nix/source-build-record-download.py  stand-in downloader that records requests
 nix/images.nix                 router image and QEMU test image: packages, files
