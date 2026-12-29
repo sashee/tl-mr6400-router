@@ -79,3 +79,7 @@
 ## Control script
 
 * [control script](./control-script.md)
+
+## mt7603 wifi driver fixes (temporary, needs to be removed with openwrt release > 25.12)
+
+* backport the mt76 fixes around how the mt7603 handles frames
