@@ -126,6 +126,7 @@
     "LTE modem (serial ports)" = [ "option" "usb_wwan" "usbserial" ];
     "USB" = [ "usbcore" "ehci_hcd" "ehci_platform" "ohci_hcd" "ohci_platform" ];
     "firewall" = [ "nf_tables" "nf_conntrack" "nf_nat" "nft_ct" "nft_chain_nat" "nft_masq" "nft_reject_inet" "nft_fib_inet" ];
+    "firewall (flow offloading)" = [ "nf_flow_table" "nf_flow_table_inet" "nft_flow_offload" ];
     "buttons and LEDs" = [ "gpio_button_hotplug" "leds_gpio" ];
   };
   # Loaded in preinit, before the settings: the reset button's driver, so
