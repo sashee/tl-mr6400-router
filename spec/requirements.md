@@ -40,6 +40,8 @@
 ## Firewall
 
 * nothing allowed in from the LTE except what IPv6 needs (ICMPv6, DHCPv6) and return traffic
+* uses software flow offloading
+    * https://openwrt.org/docs/guide-user/perf_and_log/flow_offloading
 
 ## LAN
 
