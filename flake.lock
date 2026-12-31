@@ -3,11 +3,11 @@
     "dotfiles": {
       "flake": false,
       "locked": {
-        "lastModified": 1798532335,
-        "narHash": "sha256-tYFgu5Ydna82/0nOHGg/1kYmIxz9yIOlDEiFgIe6Rgw=",
+        "lastModified": 1798633011,
+        "narHash": "sha256-4d/tD70cu6D75E/ohbTb01KHa7O8GA1e7EjwYhH69CE=",
         "owner": "sashee",
         "repo": "dotfiles",
-        "rev": "5e4473101a29cb891a55b5deb45a291d31a2f956",
+        "rev": "02a231a188d5930d98540fb5fa2e5d82f3b22a2b",
         "type": "github"
       },
       "original": {
@@ -18,11 +18,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1798525466,
-        "narHash": "sha256-AV/dLwfn0HGrHFC0+CuFF8jTvdygZOooMIMN8dcycwc=",
+        "lastModified": 1798627441,
+        "narHash": "sha256-uL+VwtefSFGHFkQv2/jqwzHQB7WsnK2KZAVAA5dggV8=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "2b3e32f383b898dd2d63f0133062d3f176925674",
+        "rev": "02a9f7a576edafdffba565cbfd9fabf5996e88f6",
         "type": "github"
       },
       "original": {
@@ -35,11 +35,11 @@
     "openwrt": {
       "flake": false,
       "locked": {
-        "lastModified": 1798066679,
-        "narHash": "sha256-J3sBeXiU6mqLu6s7kLEbn6j3ed9+KudOv94NTNfoQq8=",
+        "lastModified": 1798620944,
+        "narHash": "sha256-/gSDRI/z1squdyBhaGcFFq6f+rbqbqpgoHqHB9v0+N0=",
         "owner": "openwrt",
         "repo": "openwrt",
-        "rev": "446ac3d79a80a3c0097c1e357f45537c3b095c2d",
+        "rev": "d1eac604626aa0d4baf30634a41e8031e74d74fa",
         "type": "github"
       },
       "original": {
